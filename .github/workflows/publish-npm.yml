@@ -35,7 +35,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
           cache: pnpm
 
       - name: Setup Go
@@ -109,14 +108,13 @@ jobs:
           echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
           ls -lh "$TARBALL"
 
-      - name: Publish to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish to npm (OIDC Trusted Publishing)
         run: |
-          # Upgrade npm to >=11.5 when using OIDC Trusted Publishing (no NPM_TOKEN secret)
-          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${{ inputs.dry_run }}" != "true" ]; then
+          # npm Trusted Publishing (OIDC) requires npm >= 11.5.1 and no empty _authToken in .npmrc
+          if [ "${{ inputs.dry_run }}" != "true" ]; then
             npm install -g npm@latest
           fi
+          npm --version
           ARGS=("${{ steps.pack.outputs.tarball }}" "--access" "public" "--tag" "${{ steps.pkg.outputs.dist_tag }}")
           if [ "${{ inputs.dry_run }}" = "true" ]; then
             ARGS+=("--dry-run")
