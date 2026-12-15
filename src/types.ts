@@ -137,6 +137,8 @@ export interface TailscalePluginConfig {
   autoExpose: boolean
   /** Require Tailscale HTTPS, never silently downgrade. */
   preferHttps: boolean
+  /** Allow outbound connections to other Tailnet peers via this plugin's embedded tsnet node (no OS Tailscale/DNS required). */
+  tailnetOutbound: boolean
   /** Optional direct HTTPS endpoint bound only on explicit enable. */
   directOrigin?: string
   directCertFile?: string
@@ -160,6 +162,7 @@ export interface TailscaleApiSnapshot {
     autoStart: boolean
     autoExpose: boolean
     preferHttps: boolean
+    tailnetOutbound: boolean
     directOrigin?: string
     directActive: boolean
   }

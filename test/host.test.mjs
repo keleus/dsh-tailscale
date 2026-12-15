@@ -77,6 +77,7 @@ test('TailscaleService mounts in Cordis, registers /api/tailscale/* routes, and 
     assert.ok(routes.has('/api/tailscale/login'))
     assert.ok(routes.has('/api/tailscale/logout'))
     assert.ok(routes.has('/api/tailscale/expose'))
+    assert.ok(routes.has('/api/tailscale/outbound'))
     assert.ok(!routes.has('/api/tailscale/connect'))
     assert.ok(!routes.has('/api/tailscale/disconnect'))
     assert.ok(routes.has('/api/tailscale/ping'))
@@ -923,4 +924,71 @@ test('Heartbeat tolerates a single transient blip before disconnecting and recon
   client.notifyPeersOnline(['node-controlled'])
   await waitFor(() => client.listDevices()[0]?.status === 'connected')
   assert.equal(client.listDevices()[0].reconnecting, undefined)
+})
+
+test('tailnetOutbound switch gates embedded tsnet dialing and auto-routes .ts.net addresses to tsnet', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'dsh-outbound-'))
+  const host = new RemoteControlHost({ ctx: new Context(), getNodeHostname: () => 'host' })
+  await host.start()
+  const bridge = mockBridge(host)
+
+  const svc = new TailscaleService(new Context(), { stateDir })
+  await svc.loadPreferences()
+  await svc.remoteHost.start()
+  svc.tsnetRunning = true
+  svc.sidecar.call = (...args) => bridge.call(...args)
+
+  t.after(async () => {
+    svc.remoteClient.dispose()
+    await svc.remoteHost.dispose()
+    await host.dispose()
+    await rm(stateDir, { recursive: true, force: true })
+  })
+
+  // 1. Saving a .ts.net address under direct mode automatically switches it to tsnet;
+  //    a custom-port CGNAT HTTPS listener stays direct.
+  const autoSaved = await svc.saveConnection({
+    name: 'Mac mini Tailnet',
+    mode: 'direct',
+    targetUrl: 'https://mac-mini.tail9c0b88.ts.net',
+  })
+  assert.equal(autoSaved.connection.mode, 'tsnet')
+
+  const customPortSaved = await svc.saveConnection({
+    name: 'Custom LAN HTTPS',
+    mode: 'direct',
+    targetUrl: 'https://100.64.0.10:8443',
+  })
+  assert.equal(customPortSaved.connection.mode, 'direct')
+
+  // 2. Default tailnetOutbound is true -> direct mode with .ts.net auto-routes via embedded tsnet
+  assert.equal(svc.effectiveTailnetOutbound(), true)
+  const pending = await svc.remoteClient.connectDevice({
+    name: 'Mac mini',
+    mode: 'direct',
+    targetUrl: 'https://mac-mini.tail9c0b88.ts.net',
+  })
+  assert.equal(pending.mode, 'tsnet')
+  await host.decideIncomingRequest(pending.requestId, true)
+  await waitFor(() => svc.remoteClient.listDevices()[0]?.status === 'connected')
+
+  // 3. Disabling tailnetOutbound suspends tsnet connections (keeping pairing) and blocks new dials
+  await svc.setTailnetOutbound(false)
+  assert.equal(svc.effectiveTailnetOutbound(), false)
+  assert.equal(svc.remoteClient.listDevices()[0]?.status, 'disconnected')
+  assert.equal(svc.remoteClient.listDevices()[0]?.hasGrant, true)
+  await assert.rejects(
+    svc.remoteClient.connectDevice({ mode: 'tsnet', targetUrl: 'https://other.tail9c0b88.ts.net' }),
+    /outbound is disabled/i,
+  )
+
+  // 4. Persists across preference reload
+  const svc2 = new TailscaleService(new Context(), { stateDir })
+  await svc2.loadPreferences()
+  assert.equal(svc2.effectiveTailnetOutbound(), false)
+
+  // 5. Re-enabling tailnetOutbound resumes paired tsnet device automatically without re-pairing
+  await svc.setTailnetOutbound(true)
+  await waitFor(() => svc.remoteClient.listDevices()[0]?.status === 'connected')
+  assert.equal(svc.remoteClient.listDevices()[0]?.hasGrant, true)
 })

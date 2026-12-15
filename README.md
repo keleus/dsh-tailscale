@@ -6,7 +6,7 @@
 
 ## 功能亮点
 
-- **应用内轻量入网**：内置用户态 `tsnet` 协议栈，仅本插件的签名远控 RPC 流量走 Tailscale 通道，不转发任意端口或浏览器代理。
+- **应用内轻量入网与出站开关**：内置用户态 `tsnet` 协议栈，默认开启「通过内置 tsnet 出站连接其他节点」并自动识别 `.ts.net` / Tailscale IP 地址，无需系统 Tailscale 或 MagicDNS 即可直连其他节点，也可随时在设置中关闭出站。
 - **签名认证与持久配对**：每次配对生成独立 Ed25519 密钥对并校验时间戳、防重放随机数与 Tailnet 节点 ID；配对数据以 AES-256-GCM 加密保存在 `$DSH_HOME/tailscale/pairing/`，重启或更新插件后自动恢复，无需重复审批。
 - **左侧多设备目录树**：左侧栏按「设备 → 项目 / 无项目 → 会话」层级展示远程设备，支持实时待审批提示、离线后台自动重连及手动暂停/解除配对。
 - **免费 HTTPS 引导**：默认要求 Tailscale 自动 HTTPS（`:443`）；如未开启，插件引导前往 [Tailscale DNS 设置页](https://login.tailscale.com/admin/dns) 免费开启 MagicDNS 与 HTTPS Certificates（也可显式取消 HTTPS 选项以 WireGuard 承载 `:80`）。

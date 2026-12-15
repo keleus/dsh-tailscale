@@ -33,6 +33,28 @@ function generateRandomPairingCode(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
+function looksLikeTailnetPeerOrigin(raw: string): boolean {
+  const value = raw.trim()
+  if (!value || /[?#@\\]/.test(value)) return false
+  try {
+    const u = new URL(value.includes('://') ? value : `https://${value}`)
+    if (u.port || u.pathname !== '/') return false
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    if (host.endsWith('.ts.net') && host.length > '.ts.net'.length) return true
+    if (host.startsWith('fd7a:115c:a1e0:')) return true
+    const m = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+    if (m) {
+      const b = Number(m[1])
+      const c = Number(m[2])
+      const d = Number(m[3])
+      return b >= 64 && b <= 127 && c <= 255 && d <= 255
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
 class PanelErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   override state: { error: Error | null } = { error: null }
 
@@ -87,6 +109,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
   const [connMode, setConnMode] = useState<ConnectionMode>('direct')
   const [connName, setConnName] = useState('')
   const [connUrl, setConnUrl] = useState('')
+  const [autoSwitchedTsnet, setAutoSwitchedTsnet] = useState(false)
   const [codes, setCodes] = useState<Record<string, string>>({})
   const [directCode, setDirectCode] = useState('')
   const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>({})
@@ -214,6 +237,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
     setConnMode('direct')
     setConnName('')
     setConnUrl('')
+    setAutoSwitchedTsnet(false)
     setShowConnForm(true)
   }, [])
 
@@ -222,6 +246,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
     setConnMode(conn.mode)
     setConnName(conn.name)
     setConnUrl(conn.targetUrl)
+    setAutoSwitchedTsnet(false)
     setShowConnForm(true)
   }, [])
 
@@ -364,6 +389,20 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
     }
   }, [])
 
+  const handleToggleTailnetOutbound = useCallback(async (enabled: boolean) => {
+    setBusy(true)
+    setError(null)
+    try {
+      const next = await tailscaleApi.setTailnetOutbound(enabled)
+      setSnapshot(next)
+      void refreshRcState()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+
   const handlePing = useCallback(async (peer: PeerInfo) => {
     const target = peer.tailscaleIPs?.[0] || peer.dnsName || peer.hostname
     if (!target) return
@@ -388,6 +427,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
 
   const status = snapshot?.status
   const isRunning = status?.backendState === 'Running'
+  const tailnetOutbound = snapshot?.config.tailnetOutbound ?? true
   const stateBadge = formatBackendState(status?.backendState ?? 'Stopped', t)
   const httpsCertsReady =
     status?.self?.httpsCertsEnabled === true || (status?.self?.certDomains?.length ?? 0) > 0
@@ -462,7 +502,10 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                 <select
                   className="dsh-ts-select"
                   value={connMode}
-                  onChange={(e) => setConnMode(e.target.value as ConnectionMode)}
+                  onChange={(e) => {
+                    setConnMode(e.target.value as ConnectionMode)
+                    setAutoSwitchedTsnet(false)
+                  }}
                 >
                   <option value="direct">{t('connModeDirect')}</option>
                   <option value="tsnet">{t('connModeTsnet')}</option>
@@ -490,10 +533,18 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                   placeholder={
                     connMode === 'direct' ? t('connUrlPlaceholderDirect') : t('connUrlPlaceholderTsnet')
                   }
-                  onChange={(e) => setConnUrl(e.target.value)}
+                  onChange={(e) => {
+                    const nextUrl = e.target.value
+                    setConnUrl(nextUrl)
+                    if (connMode === 'direct' && looksLikeTailnetPeerOrigin(nextUrl)) {
+                      setConnMode('tsnet')
+                      setAutoSwitchedTsnet(true)
+                    }
+                  }}
                 />
               </label>
             </div>
+            {autoSwitchedTsnet && <div className="dsh-ts-hint">{t('autoSwitchedTsnetHint')}</div>}
 
             <div className="dsh-ts-row">
               <button
@@ -529,7 +580,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
               const paired = rc?.remoteDevices.some(
                 (d) => d.hasGrant && d.mode === conn.mode && d.targetUrl === conn.targetUrl,
               )
-              const canOpen = conn.mode === 'direct' || isRunning
+              const canOpen = conn.mode === 'direct' || (isRunning && tailnetOutbound)
               return (
                 <div key={conn.id} className="dsh-ts-list-item">
                   <div className="dsh-ts-item-main">
@@ -1052,6 +1103,25 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
           <p className="dsh-ts-card-desc">{t('clientDesc')}</p>
         </div>
 
+        <label className="dsh-ts-checkbox">
+          <input
+            type="checkbox"
+            checked={tailnetOutbound}
+            disabled={busy}
+            onChange={(e) => void handleToggleTailnetOutbound(e.target.checked)}
+          />
+          <span>
+            <strong>{t('tailnetOutboundLabel')}</strong>
+            <div className="dsh-ts-hint">{t('tailnetOutboundDesc')}</div>
+          </span>
+        </label>
+
+        {!tailnetOutbound && (
+          <div className="dsh-ts-notice" role="status">
+            {t('tailnetOutboundDisabledHint')}
+          </div>
+        )}
+
         <div className="dsh-ts-row">
           <input
             type="text"
@@ -1059,7 +1129,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             style={{ flex: 1 }}
             value={manualTarget}
             placeholder={t('manualTargetPlaceholder')}
-            disabled={!isRunning || busy}
+            disabled={!isRunning || !tailnetOutbound || busy}
             onChange={(e) => setManualTarget(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && manualTarget.trim()) {
@@ -1086,7 +1156,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
           <button
             type="button"
             className="dsh-ts-btn dsh-ts-btn-primary"
-            disabled={!isRunning || busy || !manualTarget.trim()}
+            disabled={!isRunning || !tailnetOutbound || busy || !manualTarget.trim()}
             onClick={() => {
               const target = manualTarget.trim()
               const code = manualCode.trim() || undefined
@@ -1172,7 +1242,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                         <button
                           type="button"
                           className="dsh-ts-btn"
-                          disabled={busy || !peer.online || pingingTarget === peer.id}
+                          disabled={busy || !peer.online || !tailnetOutbound || pingingTarget === peer.id}
                           onClick={() => void handlePing(peer)}
                         >
                           {t('pingButton')}
@@ -1182,7 +1252,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                             <button
                               type="button"
                               className="dsh-ts-btn dsh-ts-btn-primary"
-                              disabled={busy || !peer.online}
+                              disabled={busy || !peer.online || !tailnetOutbound}
                               onClick={() =>
                                 void handleRequestRemoteControl({
                                   name: peer.hostname,

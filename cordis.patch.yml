@@ -8,3 +8,4 @@
         autoStart: false
         autoExpose: false
         preferHttps: true
+        tailnetOutbound: true

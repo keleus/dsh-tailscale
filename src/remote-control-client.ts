@@ -1,7 +1,7 @@
 import type { PairingStore } from './pairing-store.js'
 import { randomUUID } from 'node:crypto'
 import { hostname, platform } from 'node:os'
-import { normalizeTargetUrl } from './connections-store.js'
+import { normalizeTargetUrl, isTailnetPeerOrigin } from './connections-store.js'
 import { encodeCall, endpoint, restoreIdentity, newIdentity, responseLimit } from './rc-protocol.js'
 import type { SidecarManager } from './sidecar-manager.js'
 import type { ConnectedRemoteDevice, ConnectionMode, RemoteDeviceTree, RemoteSessionDetail } from './types.js'
@@ -69,6 +69,7 @@ type Options = {
   sidecar: SidecarManager
   getNodeHostname: () => string
   isTsnetRunning?: () => boolean
+  isTailnetOutboundEnabled?: () => boolean
   retryDelaysMs?: number[]
   healthCheckIntervalMs?: number
   missedChecksBeforeDisconnect?: number
@@ -170,6 +171,9 @@ export class RemoteControlClient {
     })
     const signal = AbortSignal.any([d.abort.signal, AbortSignal.timeout(timeout)])
     const { mode, targetUrl } = d.view
+    if (mode === 'tsnet' && this.options.isTailnetOutboundEnabled?.() === false) {
+      throw new Error('Embedded tsnet outbound is disabled. Enable it in settings to dial Tailnet peers.')
+    }
     const result =
       mode === 'tsnet'
         ? await this.options.sidecar.call<Result>(
@@ -219,7 +223,13 @@ export class RemoteControlClient {
     pairingCode?: string
   }) {
     if (this.disposed) throw new Error('Disposed')
-    const mode = params.mode
+    let mode = params.mode
+    if (mode === 'direct' && isTailnetPeerOrigin(params.targetUrl)) {
+      mode = 'tsnet'
+    }
+    if (mode === 'tsnet' && this.options.isTailnetOutboundEnabled?.() === false) {
+      throw new Error('Embedded tsnet outbound is disabled. Enable it in settings to dial Tailnet peers.')
+    }
     const targetUrl = normalizeTargetUrl(params.targetUrl, mode)
     const previous = params.id
       ? this.devices.get(params.id)
@@ -277,7 +287,11 @@ export class RemoteControlClient {
   // access while this controller was offline.
   private async poll(d: Device): Promise<void> {
     try {
-      if (d.view.mode === 'tsnet' && this.options.isTsnetRunning?.() === false) throw new Error('Offline')
+      if (
+        d.view.mode === 'tsnet' &&
+        (this.options.isTsnetRunning?.() === false || this.options.isTailnetOutboundEnabled?.() === false)
+      )
+        throw new Error('Offline')
       const r = await this.call<{ status: string; grantId?: string; epoch?: string }>(
         d,
         'poll',
@@ -314,6 +328,18 @@ export class RemoteControlClient {
 
   private async check(d: Device, strict = false) {
     if (d.paused || d.checking || d.abort.signal.aborted || !d.grantId) return
+    if (d.view.mode === 'tsnet' && this.options.isTailnetOutboundEnabled?.() === false) {
+      d.missedChecks = 0
+      Object.assign(d.view, {
+        status: 'disconnected',
+        tree: undefined,
+        reconnecting: undefined,
+        retryCount: undefined,
+        nextRetryAt: undefined,
+        lastError: 'Embedded tsnet outbound is disabled',
+      })
+      return
+    }
     d.checking = true
     try {
       if (d.view.mode === 'tsnet' && this.options.isTsnetRunning?.() === false) throw new Error('Offline')
@@ -378,6 +404,7 @@ export class RemoteControlClient {
   }
 
   notifyPeersOnline(hints: string[]) {
+    if (this.options.isTailnetOutboundEnabled?.() === false) return
     for (const d of this.devices.values()) {
       if (
         d.view.mode === 'tsnet' &&
@@ -507,6 +534,18 @@ export class RemoteControlClient {
       if (d.view.mode !== mode || d.paused) continue
       if (d.grantId) this.suspend(d, false)
       else if (!d.view.requestId) this.stop(d)
+    }
+  }
+  resumeMode(mode: ConnectionMode) {
+    if (this.disposed) return
+    for (const d of this.devices.values()) {
+      if (d.view.mode !== mode || d.paused) continue
+      if (d.grantId && d.view.status !== 'connected') {
+        d.view.retryCount = 0
+        void this.check(d)
+      } else if (!d.grantId && d.view.requestId) {
+        void this.poll(d)
+      }
     }
   }
   dispose() {

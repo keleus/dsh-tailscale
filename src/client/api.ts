@@ -86,6 +86,9 @@ export const tailscaleApi = {
   direct(enabled: boolean, pairingCode: string): Promise<TailscaleApiSnapshot> {
     return requestJson('direct', 'POST', { enabled, pairingCode })
   },
+  setTailnetOutbound(enabled: boolean): Promise<TailscaleApiSnapshot> {
+    return requestJson<TailscaleApiSnapshot>('outbound', 'POST', { enabled })
+  },
   ping(target: string): Promise<PingResult> {
     return requestJson<PingResult>('ping', 'POST', { target })
   },

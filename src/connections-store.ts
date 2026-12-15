@@ -1,7 +1,36 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { BlockList, isIP } from 'node:net'
 import { dirname } from 'node:path'
 import type { ConnectionMode, ConnectionTestResult, SaveConnectionInput, SavedConnection } from './types.js'
+
+const tailscaleCgnat = new BlockList()
+tailscaleCgnat.addSubnet('100.64.0.0', 10)
+tailscaleCgnat.addSubnet('fd7a:115c:a1e0::', 48, 'ipv6')
+
+/**
+ * Returns true when `raw` points to a Tailscale MagicDNS (`*.ts.net`) host or Tailscale IP
+ * on its default port (no custom `:port`), meaning it should be dialed via embedded `tsnet`
+ * instead of relying on OS-level Tailscale / system MagicDNS.
+ */
+export function isTailnetPeerOrigin(raw: string): boolean {
+  const value = raw.trim()
+  if (!value || value.length > 1024 || /[?#@\\]/.test(value)) return false
+  try {
+    const u = new URL(value.includes('://') ? value : 'https://' + value)
+    if (u.port || u.pathname !== '/' || u.username || u.password) return false
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    if (host.endsWith('.ts.net') && host.length > '.ts.net'.length) return true
+    const ipVer = isIP(host)
+    if (ipVer === 4 || ipVer === 6) {
+      return tailscaleCgnat.check(host, ipVer === 6 ? 'ipv6' : 'ipv4')
+    }
+    return false
+  } catch {
+    return false
+  }
+}
 
 interface ConnectionsFileData {
   version: 1
@@ -122,7 +151,10 @@ export class ConnectionsStore {
   }
 
   async save(input: SaveConnectionInput): Promise<SavedConnection> {
-    const mode: ConnectionMode = input.mode === 'tsnet' ? 'tsnet' : 'direct'
+    let mode: ConnectionMode = input.mode === 'tsnet' ? 'tsnet' : 'direct'
+    if (mode === 'direct' && isTailnetPeerOrigin(input.targetUrl)) {
+      mode = 'tsnet'
+    }
     const name = input.name.trim()
     if (!name) {
       throw new Error('Connection name is required')

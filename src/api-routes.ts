@@ -124,6 +124,13 @@ export function registerTailscaleRoutes(ctx: Context, service: TailscaleService)
     return jsonResponse({ ok: true, data: snapshot })
   })
 
+  addRoute('/api/tailscale/outbound', ['POST'], async (request) => {
+    const body = await readJsonBody<{ enabled?: boolean }>(request)
+    if (typeof body.enabled !== 'boolean') throw new Error('Explicit outbound state required')
+    const snapshot = await service.setTailnetOutbound(body.enabled)
+    return jsonResponse({ ok: true, data: snapshot })
+  })
+
   addRoute('/api/tailscale/connections/save', ['POST'], async (request) => {
     const body = await readJsonBody<{
       id?: string

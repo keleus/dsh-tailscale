@@ -36,7 +36,7 @@ import type {
 
 export type * from './types.js'
 export { SidecarManager, resolveDefaultBinaryPath } from './sidecar-manager.js'
-export { ConnectionsStore, normalizeTargetUrl, probeDirectConnection } from './connections-store.js'
+export { ConnectionsStore, isTailnetPeerOrigin, normalizeTargetUrl, probeDirectConnection } from './connections-store.js'
 export { RemoteControlHost } from './remote-control-host.js'
 export { RemoteControlClient } from './remote-control-client.js'
 
@@ -59,6 +59,7 @@ interface PersistedPreferences {
   controlUrl?: string
   autoExpose?: boolean
   preferHttps?: boolean
+  tailnetOutbound?: boolean
   tsnetEnabled?: boolean
 }
 
@@ -108,6 +109,7 @@ export class TailscaleService extends Service {
     autoStart: z.boolean().default(false),
     autoExpose: z.boolean().default(false),
     preferHttps: z.boolean().default(true),
+    tailnetOutbound: z.boolean().default(true),
     binaryPath: z.string(),
     directOrigin: z.string(),
     directCertFile: z.string(),
@@ -154,6 +156,7 @@ export class TailscaleService extends Service {
       sidecar: this.sidecar,
       getNodeHostname: () => this.effectiveHostname(),
       isTsnetRunning: () => this.tsnetRunning,
+      isTailnetOutboundEnabled: () => this.effectiveTailnetOutbound(),
     })
 
     this.remoteHost = new RemoteControlHost({
@@ -284,11 +287,12 @@ export class TailscaleService extends Service {
   private async loadPreferences(): Promise<void> {
     try {
       const raw = JSON.parse(await readFile(this.prefsPath, 'utf8'))
-      const { hostname, controlUrl, preferHttps, tsnetEnabled } = raw
+      const { hostname, controlUrl, preferHttps, tailnetOutbound, tsnetEnabled } = raw
       this.prefs = {
         hostname,
         controlUrl,
         preferHttps,
+        ...(typeof tailnetOutbound === 'boolean' ? { tailnetOutbound } : {}),
         tsnetEnabled,
         autoExpose:
           raw.autoExpose === false || raw.exposeActive === false || raw.serverPairingCode ? false : undefined,
@@ -328,6 +332,10 @@ export class TailscaleService extends Service {
     return this.prefs.preferHttps ?? this.pluginConfig.preferHttps
   }
 
+  effectiveTailnetOutbound(): boolean {
+    return this.prefs.tailnetOutbound ?? this.pluginConfig.tailnetOutbound
+  }
+
   /** Reads the local DSH WebServer origin (e.g. `http://127.0.0.1:3080`) when mounted. */
   getLocalDshOrigin(): string | null {
     const webServer = this.owner.get('webServer')
@@ -355,6 +363,7 @@ export class TailscaleService extends Service {
         autoStart: this.pluginConfig.autoStart,
         autoExpose: this.effectiveAutoExpose(),
         preferHttps: this.effectivePreferHttps(),
+        tailnetOutbound: this.effectiveTailnetOutbound(),
         directOrigin: this.pluginConfig.directOrigin,
         directActive: this.remoteHost.directActive,
       },
@@ -552,7 +561,22 @@ export class TailscaleService extends Service {
     return probeDirectConnection(targetUrl)
   }
 
+  setTailnetOutbound(enabled: boolean) {
+    return this.exclusive(async () => {
+      await this.savePreferences({ tailnetOutbound: enabled })
+      if (!enabled) {
+        this.remoteClient.stopMode('tsnet')
+      } else if (this.tsnetRunning) {
+        this.remoteClient.resumeMode('tsnet')
+      }
+      return this.getSnapshot()
+    })
+  }
+
   async ping(target: string): Promise<PingResult> {
+    if (!this.effectiveTailnetOutbound()) {
+      throw new Error('Embedded tsnet outbound is disabled. Enable it in settings first.')
+    }
     return this.sidecar.ping(target)
   }
 
