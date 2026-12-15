@@ -2,6 +2,7 @@ import type {
   ConnectedRemoteDevice,
   ConnectionMode,
   ConnectionTestResult,
+  DeviceIconId,
   IncomingAuthRequest,
   LoginParams,
   PingResult,
@@ -83,7 +84,7 @@ export const tailscaleApi = {
   }): Promise<TailscaleApiSnapshot> {
     return requestJson<TailscaleApiSnapshot>('expose', 'POST', params)
   },
-  direct(enabled: boolean, pairingCode: string): Promise<TailscaleApiSnapshot> {
+  direct(enabled: boolean, pairingCode = ''): Promise<TailscaleApiSnapshot> {
     return requestJson('direct', 'POST', { enabled, pairingCode })
   },
   setTailnetOutbound(enabled: boolean): Promise<TailscaleApiSnapshot> {
@@ -118,6 +119,21 @@ export const tailscaleApi = {
   /* ── Remote Control & Multi-Device Forwarding ───────────────────────── */
   getRcState(): Promise<RemoteControlStateSnapshot> {
     return requestJson<RemoteControlStateSnapshot>('rc/state', 'GET')
+  },
+  updateLocalDeviceProfile(patch: {
+    name?: string
+    icon?: DeviceIconId
+  }): Promise<{ snapshot: TailscaleApiSnapshot; state: RemoteControlStateSnapshot }> {
+    return requestJson('rc/local/profile', 'POST', patch)
+  },
+  createLocalScratchSession(): Promise<{ sessionId: string; cwd?: string }> {
+    return requestJson('rc/local/scratch/create', 'POST', {})
+  },
+  updateRemoteDeviceProfile(
+    deviceId: string,
+    patch: { name?: string; icon?: DeviceIconId },
+  ): Promise<{ device: ConnectedRemoteDevice; state: RemoteControlStateSnapshot }> {
+    return requestJson('rc/devices/profile', 'POST', { deviceId, ...patch })
   },
   decideIncomingAuth(
     requestId: string,
@@ -172,6 +188,28 @@ export const tailscaleApi = {
   },
   cancelRemoteSession(deviceId: string, sessionId: string): Promise<{ cancelled: boolean }> {
     return requestJson('rc/devices/session/cancel', 'POST', { deviceId, sessionId })
+  },
+  setRemoteSessionPermission(
+    deviceId: string,
+    sessionId: string,
+    preset: string,
+  ): Promise<{ updated: boolean }> {
+    return requestJson('rc/devices/session/permission', 'POST', { deviceId, sessionId, preset })
+  },
+  selectRemoteSessionModel(
+    deviceId: string,
+    sessionId: string,
+    provider: string,
+    model: string,
+    reasoningEffort?: string,
+  ): Promise<{ updated: boolean }> {
+    return requestJson('rc/devices/session/model', 'POST', {
+      deviceId,
+      sessionId,
+      provider,
+      model,
+      reasoningEffort,
+    })
   },
   decideRemoteApproval(
     deviceId: string,

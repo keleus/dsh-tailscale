@@ -580,7 +580,9 @@ test('lib/client.js conforms to DSH window.__ModuleLoader__.load contract', asyn
   const meta = loaded.meta()
   assert.ok(meta.stylesheets['src/client/styles.css'], 'Expected bundled CSS stylesheet in meta')
   assert.ok(meta.stylesheets['src/client/styles.css'].text().includes('.dsh-ts-root'))
-  assert.ok(meta.stylesheets['src/client/styles.css'].text().includes('.dsh-ts-sb-tree'))
+  assert.ok(meta.stylesheets['src/client/styles.css'].text().includes('.dsh-ts-unified-list'))
+  assert.ok(meta.stylesheets['src/client/styles.css'].text().includes('.dsh-ts-input-card'))
+  assert.ok(meta.stylesheets['src/client/styles.css'].text().includes('.dsh-ts-overlay-card'))
 
   // Ensure client bundle only requires allowed browser externals
   const requiredSpecs = new Set()
@@ -600,7 +602,12 @@ test('lib/client.js conforms to DSH window.__ModuleLoader__.load contract', asyn
       return { jsx: () => null, jsxs: () => null, Fragment: Symbol('Fragment') }
     return {}
   })
-  assert.deepEqual([...requiredSpecs].sort(), ['react', 'react/jsx-runtime'])
+  assert.deepEqual([...requiredSpecs].sort(), [
+    '@deepseek-ai/dsh-client-ui-primitives/client',
+    'react',
+    'react-dom',
+    'react/jsx-runtime',
+  ])
   assert.deepEqual([...exports.inject], ['slots', 'locale'])
   assert.equal(typeof exports.apply, 'function')
 
@@ -1046,4 +1053,252 @@ test('SidecarManager auto-recovers execute permission when pnpm extracts binary 
   assert.equal(manager.isProcessRunning(), true)
   const st = await manager.status()
   assert.equal(st.backendState, 'Stopped')
+})
+
+test('RemoteControlHost + RemoteControlClient sync session controls and switch permission/model remotely', async (t) => {
+  const ctx = new Context()
+  const applied = { preset: 'auto-review', model: { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' } }
+  ctx.provide('sessionController')
+  ctx.set('sessionController', {
+    list: async () => ({
+      items: [{ sessionId: 'sess-ctrl-1', title: 'Remote Task', running: false, blank: false, updatedAt: Date.now() }],
+    }),
+    events: async () => ({ events: [] }),
+    projections: async () => ({
+      baseline: {
+        values: {
+          permissions: { preset: applied.preset },
+          plan: { active: true, pending: false },
+          modelSelection: applied.model,
+        },
+      },
+    }),
+    selectModel: async ({ provider, model, reasoningEffort }) => {
+      applied.model = { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) }
+      return { selected: applied.model }
+    },
+  })
+  ctx.provide('permissionPresets')
+  ctx.set('permissionPresets', {
+    catalog: () => ({
+      defaultPreset: 'auto-review',
+      options: [
+        { value: 'auto-review', name: 'Auto Review' },
+        { value: 'workspace-write', name: 'Workspace Write' },
+        { value: 'read-only', name: 'Read Only' },
+      ],
+    }),
+    set: async ({ preset }) => {
+      applied.preset = preset
+      return { preset }
+    },
+  })
+  ctx.provide('llm')
+  ctx.set('llm', {
+    listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+    listModels: async () => [
+      { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+      { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+    ],
+  })
+
+  const host = new RemoteControlHost({ ctx, getNodeHostname: () => 'remote-host' })
+  await host.start()
+  const bridge = mockBridge(host)
+  const client = new RemoteControlClient({
+    sidecar: { call: (...args) => bridge.call(...args) },
+    getNodeHostname: () => 'local-ctrl',
+    isTsnetRunning: () => true,
+  })
+  t.after(async () => {
+    client.dispose()
+    await host.dispose()
+  })
+
+  const { id, requestId } = await client.connectDevice({ mode: 'tsnet', targetUrl: 'https://remote.tail.ts.net' })
+  await host.decideIncomingRequest(requestId, true)
+  await waitFor(() => client.listDevices()[0]?.status === 'connected')
+
+  const initial = await client.getRemoteSession(id, 'sess-ctrl-1')
+  assert.equal(initial.controls?.permissionPreset, 'auto-review')
+  assert.equal(initial.controls?.planActive, true)
+  assert.equal(initial.controls?.model?.model, 'deepseek-chat')
+  assert.equal(initial.controls?.permissionOptions?.length, 3)
+  assert.equal(initial.controls?.modelOptions?.length, 2)
+
+  await client.setRemoteSessionPermission(id, 'sess-ctrl-1', 'workspace-write')
+  await client.selectRemoteSessionModel(id, 'sess-ctrl-1', 'deepseek', 'deepseek-reasoner', 'medium')
+
+  const updated = await client.getRemoteSession(id, 'sess-ctrl-1')
+  assert.equal(updated.controls?.permissionPreset, 'workspace-write')
+  assert.equal(updated.controls?.model?.model, 'deepseek-reasoner')
+  assert.equal(updated.controls?.model?.reasoningEffort, 'medium')
+})
+
+test('Custom local/remote device name & icon persist and unassigned sessions get isolated scratch subdirs', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-profile-scratch-'))
+  const hostStateDir = join(dir, 'host')
+  const clientStateDir = join(dir, 'client')
+
+  const createCalls = []
+  let seq = 0
+  const hostCtx = new Context()
+  hostCtx.provide('connection')
+  hostCtx.set('connection', { fetch: { register: () => () => {} } })
+  hostCtx.provide('workspaceRegistry')
+  hostCtx.set('workspaceRegistry', {
+    list: () => [{ id: 'ws-proj', title: 'MyProj', path: '/tmp/myproj', sessionIds: [] }],
+    archivedSessionIds: [],
+  })
+  hostCtx.provide('sessionController')
+  hostCtx.set('sessionController', {
+    list: async () => ({ items: [] }),
+    create: async (req) => {
+      createCalls.push(req)
+      return { sessionId: `sess-${++seq}` }
+    },
+  })
+
+  const hostSvc = new TailscaleService(hostCtx, { stateDir: hostStateDir })
+  await hostSvc.loadPreferences()
+  await hostSvc.remoteHost.start()
+
+  const clientCtx = new Context()
+  clientCtx.provide('connection')
+  clientCtx.set('connection', { fetch: { register: () => () => {} } })
+  const clientSvc = new TailscaleService(clientCtx, { stateDir: clientStateDir })
+  await clientSvc.loadPreferences()
+  await clientSvc.remoteHost.start()
+
+  const bridge = mockBridge(hostSvc.remoteHost)
+  clientSvc.tsnetRunning = true
+  clientSvc.sidecar.call = (...args) => bridge.call(...args)
+
+  t.after(async () => {
+    clientSvc.remoteClient.dispose()
+    await clientSvc.remoteHost.dispose()
+    hostSvc.remoteClient.dispose()
+    await hostSvc.remoteHost.dispose()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  // 1. Customize host device name & icon and verify persistence
+  await hostSvc.updateLocalDeviceProfile({ name: 'Mac Mini Studio', icon: 'mac-mini' })
+  assert.equal(hostSvc.remoteHost.getDeviceName(), 'Mac Mini Studio')
+  assert.equal(hostSvc.remoteHost.getDeviceIcon(), 'mac-mini')
+
+  const hostSvcReloaded = new TailscaleService(new Context(), { stateDir: hostStateDir })
+  await hostSvcReloaded.loadPreferences()
+  assert.equal(hostSvcReloaded.remoteHost.getDeviceName(), 'Mac Mini Studio')
+  assert.equal(hostSvcReloaded.remoteHost.getDeviceIcon(), 'mac-mini')
+
+  // 2. Connect client to host -> inherits host's friendly name & icon
+  const pending = await clientSvc.remoteClient.connectDevice({
+    mode: 'tsnet',
+    targetUrl: 'https://mac-mini.tail9c0b88.ts.net',
+  })
+  await hostSvc.remoteHost.decideIncomingRequest(pending.requestId, true)
+  await waitFor(() => clientSvc.remoteClient.listDevices()[0]?.status === 'connected')
+
+  const connected = clientSvc.remoteClient.listDevices()[0]
+  assert.equal(connected.name, 'Mac Mini Studio')
+  assert.equal(connected.icon, 'mac-mini')
+
+  // 3. Customize remote device name & icon locally -> survives refresh & restart
+  const edited = clientSvc.updateRemoteDeviceProfile(connected.id, { name: '客厅 Mac mini', icon: 'desktop' })
+  assert.equal(edited.device.name, '客厅 Mac mini')
+  assert.equal(edited.device.icon, 'desktop')
+  await clientSvc.refreshRemoteDevice(connected.id)
+  assert.equal(clientSvc.remoteClient.listDevices()[0].name, '客厅 Mac mini')
+  assert.equal(clientSvc.remoteClient.listDevices()[0].icon, 'desktop')
+
+  // 4. Workspace session creation passes ONLY workspaceId (never both workspaceId and cwd)
+  await clientSvc.remoteClient.createRemoteSession(connected.id, 'ws-proj')
+  assert.deepEqual(createCalls[0], { workspaceId: 'ws-proj' })
+
+  // 5. Both local and remote unassigned ("无项目") sessions allocate distinct real subdirectories under scratch/
+  await clientSvc.remoteClient.createRemoteSession(connected.id, undefined, undefined)
+  await clientSvc.remoteClient.createRemoteSession(connected.id, undefined, undefined)
+  const localScratch = await hostSvc.createLocalScratchSession()
+  const dir1 = createCalls[1]?.cwd
+  const dir2 = createCalls[2]?.cwd
+  const dir3 = localScratch.cwd
+  assert.equal(createCalls[1]?.workspaceId, undefined)
+  assert.equal(createCalls[2]?.workspaceId, undefined)
+  assert.equal(createCalls[3]?.workspaceId, undefined)
+  assert.ok(typeof dir1 === 'string' && dir1.startsWith(join(hostStateDir, 'scratch', 'session-')))
+  assert.ok(typeof dir2 === 'string' && dir2.startsWith(join(hostStateDir, 'scratch', 'session-')))
+  assert.ok(typeof dir3 === 'string' && dir3.startsWith(join(hostStateDir, 'scratch', 'session-')))
+  assert.equal(new Set([dir1, dir2, dir3]).size, 3)
+  assert.ok((await stat(dir1)).isDirectory())
+  assert.ok((await stat(dir2)).isDirectory())
+  assert.ok((await stat(dir3)).isDirectory())
+})
+
+test('Zero-config LAN direct mode auto-generates URL, 8-digit code, and pinned self-signed TLS cert', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-zero-lan-'))
+  const hostStateDir = join(dir, 'host')
+  const clientStateDir = join(dir, 'client')
+
+  const mountSvc = async (stateDir) => {
+    const ctx = new Context()
+    ctx.provide('connection')
+    ctx.set('connection', { fetch: { register: () => () => {} } })
+    const fork = ctx.plugin(TailscaleService, { stateDir })
+    await fork.await()
+    return { fork, svc: ctx.get('tailscale') }
+  }
+
+  let host = await mountSvc(hostStateDir)
+  let client = await mountSvc(clientStateDir)
+  t.after(async () => {
+    await client?.fork?.dispose()
+    await host?.fork?.dispose()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  // 1. Enable LAN direct with ZERO config and ZERO explicit pairing code -> auto URL + auto 8-digit code
+  const snap = await host.svc.directListener(true)
+  assert.equal(snap.config.directActive, true)
+  const lanUrl = snap.config.directOrigin
+  const lanCode = snap.config.directPairingCode
+  assert.ok(typeof lanUrl === 'string' && lanUrl.startsWith('https://'))
+  assert.ok(typeof lanCode === 'string' && /^\d{4}-\d{4}$/.test(lanCode))
+  assert.ok(typeof snap.config.directCertFingerprint === 'string' && snap.config.directCertFingerprint.length > 20)
+
+  // 2. Wrong pairing code is still rejected
+  await assert.rejects(
+    client.svc.remoteClient.connectDevice({ mode: 'direct', targetUrl: lanUrl, pairingCode: '0000-0000' }),
+    /rejected/,
+  )
+
+  // 3. Correct URL + auto-generated 8-digit code pairs cleanly without any CA setup
+  const pending = await client.svc.remoteClient.connectDevice({
+    mode: 'direct',
+    targetUrl: lanUrl,
+    pairingCode: lanCode,
+  })
+  assert.equal(pending.status, 'pending-approval')
+  await host.svc.remoteHost.decideIncomingRequest(pending.requestId, true)
+  await waitFor(() => client.svc.remoteClient.listDevices()[0]?.status === 'connected')
+
+  // 4. Restart both host and client -> same LAN URL, same pinned cert, reconnects automatically
+  await client.fork.dispose()
+  await host.fork.dispose()
+  host = await mountSvc(hostStateDir)
+  assert.equal(host.svc.remoteHost.directActive, true)
+  assert.equal(host.svc.remoteHost.getDirectOrigin(), lanUrl)
+  client = await mountSvc(clientStateDir)
+  await waitFor(() => client.svc.remoteClient.listDevices()[0]?.status === 'connected')
+
+  // 5. Replacing host's LAN TLS certificate (MITM / cert swap) is rejected by fingerprint pinning
+  await host.fork.dispose()
+  await rm(join(hostStateDir, 'lan-tls'), { recursive: true, force: true })
+  host = await mountSvc(hostStateDir)
+  assert.equal(host.svc.remoteHost.directActive, true)
+  assert.equal(host.svc.remoteHost.getDirectOrigin(), lanUrl)
+  await assert.rejects(
+    client.svc.remoteClient.refreshDeviceTree(pending.id),
+    /TLS certificate fingerprint mismatch/i,
+  )
 })

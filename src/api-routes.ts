@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { TailscaleService } from './index.js'
-import type { LoginParams, SaveConnectionInput } from './types.js'
+import type { DeviceIconId, LoginParams, SaveConnectionInput } from './types.js'
 
 const NO_STORE_HEADERS = {
   'cache-control': 'no-store',
@@ -206,6 +206,32 @@ export function registerTailscaleRoutes(ctx: Context, service: TailscaleService)
     return jsonResponse({ ok: true, data: service.getRemoteControlState() })
   })
 
+  addRoute('/api/tailscale/rc/local/profile', ['POST'], async (request) => {
+    const body = await readJsonBody<{ name?: string; icon?: string }>(request)
+    const result = await service.updateLocalDeviceProfile({
+      name: typeof body.name === 'string' ? body.name : undefined,
+      icon: typeof body.icon === 'string' ? (body.icon as DeviceIconId) : undefined,
+    })
+    return jsonResponse({ ok: true, data: result })
+  })
+
+  addRoute('/api/tailscale/rc/local/scratch/create', ['POST'], async () => {
+    const created = await service.createLocalScratchSession()
+    return jsonResponse({ ok: true, data: created })
+  })
+
+  addRoute('/api/tailscale/rc/devices/profile', ['POST'], async (request) => {
+    const body = await readJsonBody<{ deviceId?: string; name?: string; icon?: string }>(request)
+    if (typeof body.deviceId !== 'string' || !body.deviceId.trim()) {
+      return errorResponse('deviceId is required', 400)
+    }
+    const result = service.updateRemoteDeviceProfile(body.deviceId.trim(), {
+      name: typeof body.name === 'string' ? body.name : undefined,
+      icon: typeof body.icon === 'string' ? (body.icon as DeviceIconId) : undefined,
+    })
+    return jsonResponse({ ok: true, data: result })
+  })
+
   addRoute('/api/tailscale/rc/incoming/decide', ['POST'], async (request) => {
     const body = await readJsonBody<{ requestId?: string; approve?: boolean }>(request)
     if (typeof body.requestId !== 'string' || !body.requestId.trim()) {
@@ -325,6 +351,55 @@ export function registerTailscaleRoutes(ctx: Context, service: TailscaleService)
     }
     await service.remoteClient.cancelRemoteSession(body.deviceId.trim(), body.sessionId.trim())
     return jsonResponse({ ok: true, data: { cancelled: true } })
+  })
+
+  addRoute('/api/tailscale/rc/devices/session/permission', ['POST'], async (request) => {
+    const body = await readJsonBody<{ deviceId?: string; sessionId?: string; preset?: string }>(request)
+    if (typeof body.deviceId !== 'string' || !body.deviceId.trim()) {
+      return errorResponse('deviceId is required', 400)
+    }
+    if (typeof body.sessionId !== 'string' || !body.sessionId.trim()) {
+      return errorResponse('sessionId is required', 400)
+    }
+    if (typeof body.preset !== 'string' || !body.preset.trim()) {
+      return errorResponse('preset is required', 400)
+    }
+    await service.remoteClient.setRemoteSessionPermission(
+      body.deviceId.trim(),
+      body.sessionId.trim(),
+      body.preset.trim(),
+    )
+    return jsonResponse({ ok: true, data: { updated: true } })
+  })
+
+  addRoute('/api/tailscale/rc/devices/session/model', ['POST'], async (request) => {
+    const body = await readJsonBody<{
+      deviceId?: string
+      sessionId?: string
+      provider?: string
+      model?: string
+      reasoningEffort?: string
+    }>(request)
+    if (typeof body.deviceId !== 'string' || !body.deviceId.trim()) {
+      return errorResponse('deviceId is required', 400)
+    }
+    if (typeof body.sessionId !== 'string' || !body.sessionId.trim()) {
+      return errorResponse('sessionId is required', 400)
+    }
+    if (typeof body.provider !== 'string' || !body.provider.trim()) {
+      return errorResponse('provider is required', 400)
+    }
+    if (typeof body.model !== 'string' || !body.model.trim()) {
+      return errorResponse('model is required', 400)
+    }
+    await service.remoteClient.selectRemoteSessionModel(
+      body.deviceId.trim(),
+      body.sessionId.trim(),
+      body.provider.trim(),
+      body.model.trim(),
+      typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim() || undefined : undefined,
+    )
+    return jsonResponse({ ok: true, data: { updated: true } })
   })
 
   addRoute('/api/tailscale/rc/devices/approval/decide', ['POST'], async (request) => {

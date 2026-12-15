@@ -1,7 +1,10 @@
 import type { PairingStore } from './pairing-store.js'
-import { randomUUID } from 'node:crypto'
+import { X509Certificate, randomUUID } from 'node:crypto'
+import { request as httpsRequest } from 'node:https'
 import { hostname, platform } from 'node:os'
+import { checkServerIdentity, type TLSSocket } from 'node:tls'
 import { normalizeTargetUrl, isTailnetPeerOrigin } from './connections-store.js'
+import { LAN_CERT_CN, isPrivateLanAddress } from './lan-tls.js'
 import {
   encodeCall,
   endpoint,
@@ -12,7 +15,13 @@ import {
   restoreIdentity,
 } from './rc-protocol.js'
 import type { SidecarManager } from './sidecar-manager.js'
-import type { ConnectedRemoteDevice, ConnectionMode, RemoteDeviceTree, RemoteSessionDetail } from './types.js'
+import type {
+  ConnectedRemoteDevice,
+  ConnectionMode,
+  DeviceIconId,
+  RemoteDeviceTree,
+  RemoteSessionDetail,
+} from './types.js'
 
 interface Device {
   view: ConnectedRemoteDevice
@@ -23,6 +32,7 @@ interface Device {
   timer?: NodeJS.Timeout
   peerId?: string
   grantId?: string
+  certFingerprint?: string
   checking?: boolean
   missedChecks?: number
 }
@@ -30,45 +40,174 @@ interface Device {
 interface Result {
   status: number
   peerId?: string
+  certFingerprint?: string
   body: { ok?: boolean; data?: unknown; error?: string; code?: string; epoch?: string }
 }
 
-async function directCall(origin: string, body: string, signal: AbortSignal): Promise<Result> {
+async function directCall(
+  origin: string,
+  body: string,
+  signal: AbortSignal,
+  tlsOpts: { pinnedFingerprint?: string; allowLanTofu?: boolean } = {},
+): Promise<Result> {
   if (!origin.startsWith('https://') || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0')
     throw new Error('HTTPS required')
-  const res = await fetch(origin + endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body,
-    signal,
-    redirect: 'error',
-    credentials: 'omit',
-  })
-  const reader = res.body?.getReader()
-  if (!reader) throw new Error('Missing response')
-  let size = 0
-  const chunks: Uint8Array[] = []
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    size += value.length
-    if (size > responseLimit) {
-      await reader.cancel()
-      throw new Error('Remote response too large')
+  const u = new URL(origin)
+  const targetIp = u.hostname.replace(/^\[|\]$/g, '')
+  const isPrivate = isPrivateLanAddress(targetIp)
+
+  return new Promise<Result>((resolveCall, rejectCall) => {
+    if (signal.aborted) {
+      rejectCall(signal.reason ?? new Error('Aborted'))
+      return
     }
-    chunks.push(value)
+    let settled = false
+    const finishErr = (err: unknown) => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener('abort', onAbort)
+      rejectCall(err instanceof Error ? err : new Error(String(err)))
+    }
+    const finishOk = (res: Result) => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener('abort', onAbort)
+      resolveCall(res)
+    }
+
+    let verifiedFingerprint = ''
+
+    const req = httpsRequest(
+      {
+        hostname: targetIp,
+        port: u.port ? Number(u.port) : 443,
+        path: endpoint,
+        method: 'POST',
+        headers: {
+          host: u.host,
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+        },
+        // Fresh TLS context (never reuse globalAgent's cached SecureContext or sockets across CA/cert changes)
+        agent: false,
+        // Verify on `secureConnect` BEFORE writing any request bytes (never leak pairing codes to untrusted peers)
+        rejectUnauthorized: false,
+      },
+      (res) => {
+        let size = 0
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer) => {
+          size += chunk.length
+          if (size > responseLimit) {
+            req.destroy()
+            finishErr(new Error('Remote response too large'))
+            return
+          }
+          chunks.push(chunk)
+        })
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+            finishOk({
+              status: res.statusCode ?? 0,
+              certFingerprint: verifiedFingerprint || undefined,
+              body: parsed,
+            })
+          } catch (err) {
+            finishErr(err)
+          }
+        })
+        res.on('error', finishErr)
+      },
+    )
+
+    req.on('socket', (rawSocket) => {
+      const tlsSocket = rawSocket as TLSSocket
+      tlsSocket.once('secureConnect', () => {
+        const peerCert = tlsSocket.getPeerCertificate(true)
+        const fingerprint256 = typeof peerCert?.fingerprint256 === 'string' ? peerCert.fingerprint256 : ''
+        let verified =
+          tlsSocket.authorized === true &&
+          Boolean(peerCert?.raw) &&
+          checkServerIdentity(targetIp, peerCert) === undefined
+
+        if (!verified) {
+          if (!isPrivate || !fingerprint256 || !peerCert?.raw) {
+            req.destroy()
+            finishErr(new Error('fetch failed: untrusted TLS certificate'))
+            return
+          }
+          if (tlsOpts.pinnedFingerprint) {
+            if (fingerprint256 === tlsOpts.pinnedFingerprint) {
+              verified = true
+            } else {
+              req.destroy()
+              finishErr(new Error('TLS certificate fingerprint mismatch'))
+              return
+            }
+          } else if (tlsOpts.allowLanTofu) {
+            try {
+              const x509 = new X509Certificate(peerCert.raw)
+              if (peerCert.subject?.CN === LAN_CERT_CN && Boolean(x509.checkIP(targetIp))) {
+                verified = true
+              }
+            } catch {
+              verified = false
+            }
+          }
+        } else if (tlsOpts.pinnedFingerprint && fingerprint256 && fingerprint256 !== tlsOpts.pinnedFingerprint) {
+          req.destroy()
+          finishErr(new Error('TLS certificate fingerprint mismatch'))
+          return
+        }
+
+        if (!verified) {
+          req.destroy()
+          finishErr(new Error('fetch failed: untrusted TLS certificate'))
+          return
+        }
+
+        verifiedFingerprint = fingerprint256
+        req.end(body)
+      })
+    })
+
+    const onAbort = () => {
+      req.destroy()
+      finishErr(signal.reason ?? new Error('Aborted'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    req.on('error', (err) => finishErr(new Error(`fetch failed: ${err.message}`)))
+  })
+}
+
+const VALID_DEVICE_ICONS = new Set<DeviceIconId>([
+  'auto',
+  'mac-mini',
+  'macbook',
+  'desktop',
+  'windows',
+  'linux',
+  'server',
+  'apple',
+])
+
+export function normalizeDeviceIcon(raw: unknown): DeviceIconId {
+  if (typeof raw === 'string' && VALID_DEVICE_ICONS.has(raw as DeviceIconId)) {
+    return raw as DeviceIconId
   }
-  return { status: res.status, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }
+  return 'auto'
 }
 
 interface SavedDevice {
   view: Pick<
     ConnectedRemoteDevice,
-    'id' | 'name' | 'mode' | 'targetUrl' | 'hostname' | 'os' | 'requestId' | 'verificationCode'
+    'id' | 'name' | 'customName' | 'icon' | 'mode' | 'targetUrl' | 'hostname' | 'os' | 'requestId' | 'verificationCode'
   >
   privateKey: string
   peerId?: string
   grantId?: string
+  certFingerprint?: string
   paused?: boolean
 }
 
@@ -90,7 +229,7 @@ export class RemoteControlClient {
 
   load() {
     for (const saved of this.options.store?.get<SavedDevice[]>('devices') ?? []) {
-      const { view, privateKey, peerId, grantId, paused } = saved
+      const { view, privateKey, peerId, grantId, certFingerprint, paused } = saved
       if (
         normalizeTargetUrl(view.targetUrl, view.mode) !== view.targetUrl ||
         (view.mode === 'tsnet' && !peerId) ||
@@ -102,6 +241,7 @@ export class RemoteControlClient {
         identity: restoreIdentity(privateKey),
         peerId,
         grantId,
+        certFingerprint,
         paused,
         abort: new AbortController(),
       }
@@ -118,12 +258,24 @@ export class RemoteControlClient {
     const devices: SavedDevice[] = []
     for (const d of this.devices.values()) {
       if (d === exclude || !d.identity || (!d.grantId && !d.view.requestId)) continue
-      const { id, name, mode, targetUrl, hostname, os, requestId, verificationCode } = d.view
+      const { id, name, customName, icon, mode, targetUrl, hostname, os, requestId, verificationCode } = d.view
       devices.push({
-        view: { id, name, mode, targetUrl, hostname, os, requestId, verificationCode },
+        view: {
+          id,
+          name,
+          ...(customName ? { customName } : {}),
+          ...(icon ? { icon } : {}),
+          mode,
+          targetUrl,
+          hostname,
+          os,
+          requestId,
+          verificationCode,
+        },
         privateKey: d.identity.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64url'),
         peerId: d.peerId,
         grantId: d.grantId,
+        ...(d.certFingerprint ? { certFingerprint: d.certFingerprint } : {}),
         paused: d.paused,
       })
     }
@@ -190,11 +342,19 @@ export class RemoteControlClient {
             timeout,
             signal,
           )
-        : await directCall(targetUrl, body, signal)
+        : await directCall(targetUrl, body, signal, {
+            pinnedFingerprint: d.certFingerprint,
+            allowLanTofu: action === 'pair',
+          })
     signal.throwIfAborted()
     if (mode === 'tsnet') {
       if (!result.peerId || (d.peerId && d.peerId !== result.peerId)) throw new Error('Peer identity changed')
       d.peerId = result.peerId
+    } else if (result.certFingerprint) {
+      if (d.certFingerprint && d.certFingerprint !== result.certFingerprint) {
+        throw new Error('TLS certificate fingerprint mismatch')
+      }
+      d.certFingerprint = result.certFingerprint
     }
     const epoch = result.body?.epoch
     if (
@@ -378,6 +538,10 @@ export class RemoteControlClient {
         nextRetryAt: undefined,
         os: tree.os,
         hostname: tree.hostname,
+        ...(!d.view.customName && tree.deviceName ? { name: tree.deviceName } : {}),
+        ...(!d.view.icon && tree.deviceIcon && tree.deviceIcon !== 'auto'
+          ? { icon: normalizeDeviceIcon(tree.deviceIcon) }
+          : {}),
       })
       const interval = this.options.healthCheckIntervalMs ?? 20_000
       if (interval > 0) this.schedule(d, interval, () => this.check(d))
@@ -474,6 +638,18 @@ export class RemoteControlClient {
   async cancelRemoteSession(id: string, sessionId: string) {
     await this.call(this.device(id), 'cancel', { sessionId })
   }
+  async setRemoteSessionPermission(id: string, sessionId: string, preset: string) {
+    await this.call(this.device(id), 'setPermission', { sessionId, preset })
+  }
+  async selectRemoteSessionModel(
+    id: string,
+    sessionId: string,
+    provider: string,
+    model: string,
+    reasoningEffort?: string,
+  ) {
+    await this.call(this.device(id), 'selectModel', { sessionId, provider, model, reasoningEffort })
+  }
   async decideRemoteApproval(id: string, approvalId: string, decision: 'allowed-once' | 'rejected') {
     await this.call(this.device(id), 'approval', { approvalId, decision })
   }
@@ -530,6 +706,26 @@ export class RemoteControlClient {
         { requestId: final.view.requestId },
         2500,
       ).catch(() => {})
+  }
+  updateDeviceProfile(id: string, patch: { name?: string; icon?: DeviceIconId }): ConnectedRemoteDevice {
+    const d = this.devices.get(id)
+    if (!d) throw new Error(`Remote device ${id} not found`)
+    if (patch.name !== undefined) {
+      const cleaned = patch.name.trim().slice(0, 64)
+      if (cleaned) {
+        d.view.name = cleaned
+        d.view.customName = true
+      } else {
+        d.view.customName = undefined
+        d.view.name = d.view.tree?.deviceName || d.view.hostname || new URL(d.view.targetUrl).hostname
+      }
+    }
+    if (patch.icon !== undefined) {
+      const nextIcon = normalizeDeviceIcon(patch.icon)
+      d.view.icon = nextIcon === 'auto' ? undefined : nextIcon
+    }
+    this.persist()
+    return { ...d.view }
   }
   async removeDevice(id: string) {
     const d = this.devices.get(id)

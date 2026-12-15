@@ -45,7 +45,7 @@ jobs:
         run: |
           externals="$(grep -oE 'require\("[^"]+"\)' lib/client.js | sort -u)"
           echo "$externals"
-          expected=$'require("react")\nrequire("react/jsx-runtime")'
+          expected=$'require("@deepseek-ai/dsh-client-ui-primitives/client")\nrequire("react")\nrequire("react-dom")\nrequire("react/jsx-runtime")'
           if [ "$externals" != "$expected" ]; then
             echo "Unexpected browser externals in lib/client.js" >&2
             exit 1

@@ -1,14 +1,16 @@
 import { Component, useCallback, useEffect, useState, type ReactNode } from 'react'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
   ConnectionMode,
-  ConnectionTestResult,
+  DeviceIconId,
   PeerInfo,
   PingResult,
-  SavedConnection,
   TailscaleApiSnapshot,
 } from '../types.js'
 import { tailscaleApi } from './api.js'
+import { DeviceIcon, deviceIconLabel } from './DeviceIcons.js'
+import { EditDeviceModal, type EditDeviceModalTarget } from './EditDeviceModal.js'
 import { refreshRcState, setRcSnapshot, useRemoteControlStore } from './remote-store.js'
 
 export type TailscaleSettingsProps = PropsLocale<'tailscaleP2p'>
@@ -43,28 +45,6 @@ function generateRandomPairingCode(): string {
 
 function normalizedCodeLength(raw: string): number {
   return raw.replace(/[\s-]+/g, '').length
-}
-
-function looksLikeTailnetPeerOrigin(raw: string): boolean {
-  const value = raw.trim()
-  if (!value || /[?#@\\]/.test(value)) return false
-  try {
-    const u = new URL(value.includes('://') ? value : `https://${value}`)
-    if (u.port || u.pathname !== '/') return false
-    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase()
-    if (host.endsWith('.ts.net') && host.length > '.ts.net'.length) return true
-    if (host.startsWith('fd7a:115c:a1e0:')) return true
-    const m = /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
-    if (m) {
-      const b = Number(m[1])
-      const c = Number(m[2])
-      const d = Number(m[3])
-      return b >= 64 && b <= 127 && c <= 255 && d <= 255
-    }
-    return false
-  } catch {
-    return false
-  }
 }
 
 class PanelErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
@@ -115,17 +95,9 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
   const [preferHttps, setPreferHttps] = useState(true)
   const [serverPairingCode, setServerPairingCode] = useState('')
 
-  // Saved LAN / existing-P2P direct connections form state
-  const [showConnForm, setShowConnForm] = useState(false)
-  const [editingConnId, setEditingConnId] = useState<string | null>(null)
-  const [connMode, setConnMode] = useState<ConnectionMode>('direct')
-  const [connName, setConnName] = useState('')
-  const [connUrl, setConnUrl] = useState('')
-  const [autoSwitchedTsnet, setAutoSwitchedTsnet] = useState(false)
-  const [codes, setCodes] = useState<Record<string, string>>({})
-  const [directCode, setDirectCode] = useState('')
-  const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>({})
-  const [testingConnId, setTestingConnId] = useState<string | null>(null)
+  // LAN direct connect state
+  const [lanTargetUrl, setLanTargetUrl] = useState('')
+  const [lanPairingCode, setLanPairingCode] = useState('')
 
   // Quick tsnet connect & peer ping state
   const [manualTarget, setManualTarget] = useState('')
@@ -134,7 +106,10 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
   const [pingResults, setPingResults] = useState<Record<string, PingResult>>({})
   const [pingingTarget, setPingingTarget] = useState<string | null>(null)
   const [showAllPeers, setShowAllPeers] = useState(false)
+  const [showServerAdvanced, setShowServerAdvanced] = useState(false)
+  const [showClientAdvanced, setShowClientAdvanced] = useState(false)
   const [showLogs, setShowLogs] = useState(false)
+  const [editDeviceTarget, setEditDeviceTarget] = useState<EditDeviceModalTarget | null>(null)
 
   const loadStatus = useCallback(async (syncInputs = false) => {
     try {
@@ -244,77 +219,6 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
     }
   }, [])
 
-  const openNewConnectionForm = useCallback(() => {
-    setEditingConnId(null)
-    setConnMode('direct')
-    setConnName('')
-    setConnUrl('')
-    setAutoSwitchedTsnet(false)
-    setShowConnForm(true)
-  }, [])
-
-  const openEditConnectionForm = useCallback((conn: SavedConnection) => {
-    setEditingConnId(conn.id)
-    setConnMode(conn.mode)
-    setConnName(conn.name)
-    setConnUrl(conn.targetUrl)
-    setAutoSwitchedTsnet(false)
-    setShowConnForm(true)
-  }, [])
-
-  const handleSaveConnection = useCallback(async () => {
-    setBusy(true)
-    setError(null)
-    try {
-      const res = await tailscaleApi.saveConnection({
-        id: editingConnId ?? undefined,
-        name: connName.trim(),
-        mode: connMode,
-        targetUrl: connUrl.trim(),
-      })
-      setSnapshot(res.snapshot)
-      setShowConnForm(false)
-      setEditingConnId(null)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }, [editingConnId, connName, connMode, connUrl])
-
-  const handleDeleteConnection = useCallback(async (id: string) => {
-    setBusy(true)
-    setError(null)
-    try {
-      const next = await tailscaleApi.deleteConnection(id)
-      setSnapshot(next)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }, [])
-
-  const handleTestSavedConnection = useCallback(async (conn: SavedConnection) => {
-    setTestingConnId(conn.id)
-    try {
-      const res = await tailscaleApi.testConnection({ id: conn.id })
-      setTestResults((prev) => ({ ...prev, [conn.id]: res }))
-    } catch (err) {
-      setTestResults((prev) => ({
-        ...prev,
-        [conn.id]: {
-          reachable: false,
-          isHttps: conn.targetUrl.startsWith('https://'),
-          latencyMs: 0,
-          error: err instanceof Error ? err.message : String(err),
-        },
-      }))
-    } finally {
-      setTestingConnId(null)
-    }
-  }, [])
-
   const openExternalUrl = useCallback(async (url: string) => {
     const trimmed = url.trim()
     if (!trimmed.startsWith('https://')) return
@@ -339,7 +243,6 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
       setError(null)
       try {
         const res = await tailscaleApi.connectRemoteDevice(params)
-        setCodes((prev) => ({ ...prev, [params.targetUrl]: '' }))
         setRcSnapshot(res.state)
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
@@ -388,6 +291,30 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
       setBusy(false)
     }
   }, [])
+
+  const handleSaveDeviceProfile = useCallback(
+    async (patch: { name: string; icon: DeviceIconId }) => {
+      if (!editDeviceTarget) return
+      setBusy(true)
+      setError(null)
+      try {
+        if (editDeviceTarget.kind === 'local') {
+          const res = await tailscaleApi.updateLocalDeviceProfile(patch)
+          setSnapshot(res.snapshot)
+          setRcSnapshot(res.state)
+        } else if (editDeviceTarget.deviceId) {
+          const res = await tailscaleApi.updateRemoteDeviceProfile(editDeviceTarget.deviceId, patch)
+          setRcSnapshot(res.state)
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+        throw err
+      } finally {
+        setBusy(false)
+      }
+    },
+    [editDeviceTarget],
+  )
 
   const handleDisconnect = useCallback(async (id: string) => {
     setBusy(true)
@@ -449,7 +376,6 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
     snapshot?.httpsSetupUrl ||
     'https://login.tailscale.com/admin/dns'
   const showHttpsGuide = isRunning && !httpsCertsReady
-  const savedConnections = Array.isArray(snapshot?.savedConnections) ? snapshot.savedConnections : []
   const peers = Array.isArray(status?.peers) ? status.peers : []
   const dshPeers = peers.filter((p) => p.isDshCandidate)
   const hiddenOtherPeersCount = peers.length - dshPeers.length
@@ -486,212 +412,162 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
         </div>
       )}
 
-      {/* Card 1: Saved LAN / Existing-P2P Direct Connections (works with or without embedded tsnet login) */}
+      {/* Local Device Identity (Name & Icon customization) */}
+      <section className="dsh-ts-card">
+        <div className="dsh-ts-card-header">
+          <div className="dsh-ts-device-id-row">
+            <div className="dsh-ts-device-id-glyph">
+              <DeviceIcon
+                icon={rc?.deviceIcon ?? snapshot?.config.deviceIcon ?? 'auto'}
+                os={rc?.os}
+                name={rc?.deviceName ?? snapshot?.config.deviceName}
+                size={20}
+              />
+            </div>
+            <div>
+              <h3 className="dsh-ts-card-title">
+                本机设备：{rc?.deviceName ?? snapshot?.config.deviceName ?? '本机'}
+              </h3>
+              <p className="dsh-ts-card-desc">
+                图标：{deviceIconLabel(rc?.deviceIcon ?? snapshot?.config.deviceIcon)} · 显示在左侧边栏并作为连接标识
+              </p>
+            </div>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() =>
+              setEditDeviceTarget({
+                kind: 'local',
+                name: rc?.deviceName ?? snapshot?.config.deviceName ?? '',
+                icon: rc?.deviceIcon ?? snapshot?.config.deviceIcon ?? 'auto',
+                os: rc?.os,
+              })
+            }
+          >
+            编辑本机
+          </Button>
+        </div>
+      </section>
+
+      {/* LAN Direct Card: zero-config 1-click URL + 8-digit pairing code (works without Tailscale) */}
       <section className="dsh-ts-card">
         <div className="dsh-ts-card-header">
           <div>
-            <h3 className="dsh-ts-card-title">{t('savedSection')}</h3>
-            <p className="dsh-ts-card-desc">{t('savedDesc')}</p>
+            <h3 className="dsh-ts-card-title">局域网直连（无需 Tailscale）</h3>
+            <p className="dsh-ts-card-desc">
+              被控端一键开启并自动生成内网加密地址与 8 位配对码；控制端填入地址与配对码即可申请连接，无需配置证书。
+            </p>
           </div>
-          {!showConnForm && (
-            <button
-              type="button"
-              className="dsh-ts-btn dsh-ts-btn-primary"
-              disabled={busy}
-              onClick={openNewConnectionForm}
-            >
-              + {t('addConnectionButton')}
-            </button>
-          )}
+          <Button
+            variant={snapshot?.config.directActive ? 'outline' : 'primary'}
+            size="sm"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true)
+              setError(null)
+              try {
+                const next = await tailscaleApi.direct(!snapshot?.config.directActive)
+                setSnapshot(next)
+                void refreshRcState()
+              } catch (err) {
+                setError(err instanceof Error ? err.message : String(err))
+              } finally {
+                setBusy(false)
+              }
+            }}
+          >
+            {snapshot?.config.directActive ? '关闭局域网远控' : '开启局域网远控'}
+          </Button>
         </div>
 
-        {showConnForm && (
-          <div className="dsh-ts-form-panel">
-            <strong>{editingConnId ? t('editConnectionTitle') : t('newConnectionTitle')}</strong>
-            <div className="dsh-ts-row">
-              <label className="dsh-ts-field">
-                <span className="dsh-ts-label">{t('connModeLabel')}</span>
-                <select
-                  className="dsh-ts-select"
-                  value={connMode}
-                  onChange={(e) => {
-                    setConnMode(e.target.value as ConnectionMode)
-                    setAutoSwitchedTsnet(false)
-                  }}
-                >
-                  <option value="direct">{t('connModeDirect')}</option>
-                  <option value="tsnet">{t('connModeTsnet')}</option>
-                </select>
-              </label>
-              <label className="dsh-ts-field">
-                <span className="dsh-ts-label">{t('connNameLabel')}</span>
-                <input
-                  type="text"
-                  className="dsh-ts-input"
-                  value={connName}
-                  placeholder={t('connNamePlaceholder')}
-                  onChange={(e) => setConnName(e.target.value)}
-                />
-              </label>
-            </div>
-
-            <div className="dsh-ts-row">
-              <label className="dsh-ts-field">
-                <span className="dsh-ts-label">{t('connUrlLabel')}</span>
-                <input
-                  type="text"
-                  className="dsh-ts-input"
-                  value={connUrl}
-                  placeholder={
-                    connMode === 'direct' ? t('connUrlPlaceholderDirect') : t('connUrlPlaceholderTsnet')
-                  }
-                  onChange={(e) => {
-                    const nextUrl = e.target.value
-                    setConnUrl(nextUrl)
-                    if (connMode === 'direct' && looksLikeTailnetPeerOrigin(nextUrl)) {
-                      setConnMode('tsnet')
-                      setAutoSwitchedTsnet(true)
-                    }
-                  }}
-                />
-              </label>
-            </div>
-            {autoSwitchedTsnet && <div className="dsh-ts-hint">{t('autoSwitchedTsnetHint')}</div>}
-
-            <div className="dsh-ts-row">
-              <button
-                type="button"
-                className="dsh-ts-btn dsh-ts-btn-primary"
-                disabled={busy || !connName.trim() || !connUrl.trim()}
-                onClick={() => void handleSaveConnection()}
-              >
-                {t('saveConnectionButton')}
-              </button>
+        {snapshot?.config.directActive && snapshot.config.directOrigin && (
+          <div className="dsh-ts-auth-box">
+            <div className="dsh-ts-row" style={{ justifyContent: 'space-between' }}>
+              <div className="dsh-ts-row">
+                <span className="dsh-ts-label">本机局域网地址</span>
+                <code className="dsh-ts-code">{snapshot.config.directOrigin}</code>
+              </div>
               <button
                 type="button"
                 className="dsh-ts-btn"
-                disabled={busy}
-                onClick={() => {
-                  setShowConnForm(false)
-                  setEditingConnId(null)
-                }}
+                onClick={() => void copyText('direct-url', snapshot.config.directOrigin!)}
               >
-                {t('cancelButton')}
+                {copiedKey === 'direct-url' ? '已复制' : '复制地址'}
               </button>
             </div>
+            {snapshot.config.directPairingCode && (
+              <div className="dsh-ts-row" style={{ justifyContent: 'space-between' }}>
+                <div className="dsh-ts-row">
+                  <span className="dsh-ts-label">配对码</span>
+                  <code className="dsh-ts-code" style={{ fontSize: 14, fontWeight: 600, letterSpacing: 1 }}>
+                    {snapshot.config.directPairingCode}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  className="dsh-ts-btn"
+                  onClick={() => void copyText('direct-code', snapshot.config.directPairingCode!)}
+                >
+                  {copiedKey === 'direct-code' ? '已复制' : '复制配对码'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
-        {savedConnections.length === 0 ? (
-          <div className="dsh-ts-card-desc">{t('noSavedConnections')}</div>
-        ) : (
-          <div className="dsh-ts-list">
-            {savedConnections.map((conn) => {
-              const probe = testResults[conn.id]
-              const isHttps = conn.targetUrl.startsWith('https://')
-              const paired = rc?.remoteDevices.some(
-                (d) => d.hasGrant && d.mode === conn.mode && d.targetUrl === conn.targetUrl,
-              )
-              const canOpen = conn.mode === 'direct' || (isRunning && tailnetOutbound)
-              return (
-                <div key={conn.id} className="dsh-ts-list-item">
-                  <div className="dsh-ts-item-main">
-                    <div className="dsh-ts-item-title">
-                      <span>{conn.name}</span>
-                      <span
-                        className={
-                          conn.mode === 'direct'
-                            ? 'dsh-ts-badge dsh-ts-badge-accent'
-                            : 'dsh-ts-badge dsh-ts-badge-ok'
-                        }
-                      >
-                        {conn.mode === 'direct' ? t('modeBadgeDirect') : t('modeBadgeTsnet')}
-                      </span>
-                      {!isHttps && (
-                        <span className="dsh-ts-badge dsh-ts-badge-warn">{t('httpPlainWarning')}</span>
-                      )}
-                      {probe && (
-                        <span
-                          className={
-                            probe.reachable
-                              ? 'dsh-ts-badge dsh-ts-badge-ok'
-                              : 'dsh-ts-badge dsh-ts-badge-warn'
-                          }
-                        >
-                          {probe.reachable
-                            ? `${t('testReachable')} (${probe.latencyMs.toFixed(0)}ms${probe.status ? `, HTTP ${probe.status}` : ''})`
-                            : t('testUnreachable')}
-                        </span>
-                      )}
-                    </div>
-                    <div className="dsh-ts-item-sub">
-                      <code className="dsh-ts-code">{conn.targetUrl}</code>
-                    </div>
-                    {!paired && (
-                      <input
-                        className="dsh-ts-input"
-                        type="text"
-                        inputMode="numeric"
-                        autoComplete="off"
-                        placeholder={conn.mode === 'direct' ? '8 位数字配对码（必填，如 4829-1735）' : '8 位数字配对码（可选）'}
-                        value={codes[conn.targetUrl] ?? ''}
-                        onChange={(e) => setCodes({ ...codes, [conn.targetUrl]: e.target.value })}
-                      />
-                    )}
-                    {probe?.error && <div className="dsh-ts-error">{probe.error}</div>}
-                  </div>
-                  <div className="dsh-ts-row">
-                    {conn.mode === 'direct' && (
-                      <button
-                        type="button"
-                        className="dsh-ts-btn"
-                        disabled={busy || testingConnId === conn.id}
-                        onClick={() => void handleTestSavedConnection(conn)}
-                      >
-                        {testingConnId === conn.id ? t('testingButton') : t('testConnectionButton')}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="dsh-ts-btn dsh-ts-btn-primary"
-                      disabled={
-                        busy ||
-                        !canOpen ||
-                        (!paired && conn.mode === 'direct' && !codes[conn.targetUrl]?.trim())
-                      }
-                      onClick={() =>
-                        void handleRequestRemoteControl({
-                          name: conn.name,
-                          mode: conn.mode,
-                          targetUrl: conn.targetUrl,
-                          pairingCode: codes[conn.targetUrl],
-                        })
-                      }
-                    >
-                      {paired ? '连接' : '申请远程控制'}
-                    </button>
-                    <button
-                      type="button"
-                      className="dsh-ts-btn"
-                      disabled={busy}
-                      onClick={() => openEditConnectionForm(conn)}
-                    >
-                      {t('editButton')}
-                    </button>
-                    <button
-                      type="button"
-                      className="dsh-ts-btn dsh-ts-btn-danger"
-                      disabled={busy}
-                      onClick={() => void handleDeleteConnection(conn.id)}
-                    >
-                      {t('deleteButton')}
-                    </button>
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        )}
+        <div className="dsh-ts-row">
+          <input
+            type="text"
+            className="dsh-ts-input"
+            style={{ flex: 1, minWidth: 200 }}
+            value={lanTargetUrl}
+            placeholder="输入对方局域网地址，例如 https://192.168.1.50:54321"
+            disabled={busy}
+            onChange={(e) => setLanTargetUrl(e.target.value)}
+          />
+          <input
+            type="text"
+            inputMode="numeric"
+            autoComplete="off"
+            className="dsh-ts-input"
+            style={{ maxWidth: 168 }}
+            value={lanPairingCode}
+            placeholder="8 位配对码"
+            disabled={busy}
+            onChange={(e) => setLanPairingCode(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && lanTargetUrl.trim() && lanPairingCode.trim()) {
+                const target = lanTargetUrl.trim()
+                const code = lanPairingCode.trim()
+                void handleRequestRemoteControl({
+                  name: target.replace(/^https?:\/\//i, ''),
+                  mode: 'direct',
+                  targetUrl: target,
+                  pairingCode: code,
+                }).then(() => setLanPairingCode(''))
+              }
+            }}
+          />
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={busy || !lanTargetUrl.trim() || normalizedCodeLength(lanPairingCode) < 8}
+            onClick={() => {
+              const target = lanTargetUrl.trim()
+              const code = lanPairingCode.trim()
+              void handleRequestRemoteControl({
+                name: target.replace(/^https?:\/\//i, ''),
+                mode: 'direct',
+                targetUrl: target,
+                pairingCode: code,
+              }).then(() => setLanPairingCode(''))
+            }}
+          >
+            申请连接
+          </Button>
+        </div>
       </section>
 
       {/* Card 2: Embedded tsnet Node & Click-to-Login */}
@@ -892,106 +768,91 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             <h3 className="dsh-ts-card-title">{t('serverSection')}</h3>
             <p className="dsh-ts-card-desc">{t('serverDesc')}</p>
           </div>
-          <button
-            type="button"
-            className={
-              status?.expose.active ? 'dsh-ts-btn dsh-ts-btn-danger' : 'dsh-ts-btn dsh-ts-btn-primary'
-            }
+          <Button
+            variant={status?.expose.active ? 'outline' : 'primary'}
+            size="sm"
             disabled={busy || !isRunning || (!status?.expose.active && !snapshot?.remoteControlOrigin)}
             onClick={() => void handleToggleExpose()}
           >
             {status?.expose.active ? t('exposeStop') : t('exposeStart')}
+          </Button>
+        </div>
+
+        {status?.expose.active && status.expose.publicUrl && (
+          <div className="dsh-ts-row">
+            <span className="dsh-ts-label">{t('exposedUrlLabel')}:</span>
+            <code className="dsh-ts-code">{status.expose.publicUrl}</code>
+            {status.expose.pairingCodeRequired && (
+              <span className="dsh-ts-badge dsh-ts-badge-ok">{t('pairingProtectedBadge')}</span>
+            )}
+            <button
+              type="button"
+              className="dsh-ts-btn"
+              onClick={() => void copyText('exposeUrl', status.expose.publicUrl!)}
+            >
+              {copiedKey === 'exposeUrl' ? t('copied') : t('copyUrl')}
+            </button>
+          </div>
+        )}
+
+        <div>
+          <button
+            type="button"
+            className="dsh-ts-link-toggle"
+            onClick={() => setShowServerAdvanced((v) => !v)}
+          >
+            {showServerAdvanced ? '▾ ' : '▸ '}
+            高级选项（HTTPS / 可选配对码）
           </button>
         </div>
 
-        <label className="dsh-ts-checkbox">
-          <input
-            type="checkbox"
-            checked={preferHttps}
-            disabled={status?.expose.active}
-            onChange={(e) => setPreferHttps(e.target.checked)}
-          />
-          <span>{t('preferHttpsLabel')}</span>
-        </label>
+        {showServerAdvanced && (
+          <div className="dsh-ts-form-panel">
+            <label className="dsh-ts-checkbox">
+              <input
+                type="checkbox"
+                checked={preferHttps}
+                disabled={status?.expose.active}
+                onChange={(e) => setPreferHttps(e.target.checked)}
+              />
+              <span>{t('preferHttpsLabel')}</span>
+            </label>
 
-        <div className="dsh-ts-row">
-          <label className="dsh-ts-field">
-            <span className="dsh-ts-label">{t('serverPairingCodeLabel')}</span>
-            <input
-              type="text"
-              inputMode="numeric"
-              autoComplete="off"
-              className="dsh-ts-input"
-              value={serverPairingCode}
-              disabled={status?.expose.active}
-              placeholder={t('serverPairingCodePlaceholder')}
-              onChange={(e) => setServerPairingCode(e.target.value)}
-            />
-          </label>
-          {!status?.expose.active && (
-            <button
-              type="button"
-              className="dsh-ts-btn"
-              style={{ alignSelf: 'flex-end' }}
-              onClick={() => setServerPairingCode(generateRandomPairingCode())}
-            >
-              {t('generateCodeButton')}
-            </button>
-          )}
-          {serverPairingCode.trim() && (
-            <button
-              type="button"
-              className="dsh-ts-btn"
-              style={{ alignSelf: 'flex-end' }}
-              onClick={() => void copyText('serverCode', serverPairingCode.trim())}
-            >
-              {copiedKey === 'serverCode' ? t('copied') : t('copyCode')}
-            </button>
-          )}
-        </div>
-
-        {snapshot?.config.directOrigin && (
-          <div className="dsh-ts-row">
-            <span>局域网 HTTPS · {snapshot.config.directOrigin}</span>
-            <input
-              className="dsh-ts-input"
-              autoComplete="off"
-              type="text"
-              inputMode="numeric"
-              value={directCode}
-              disabled={snapshot.config.directActive}
-              placeholder="8 位数字配对码（如 4829-1735）"
-              onChange={(e) => setDirectCode(e.target.value)}
-            />
-            {directCode && (
-              <button type="button" className="dsh-ts-btn" onClick={() => void copyText('direct-code', directCode)}>
-                {copiedKey === 'direct-code' ? '已复制' : '复制配对码'}
-              </button>
-            )}
-            {!snapshot.config.directActive && (
-              <button type="button" className="dsh-ts-btn" onClick={() => setDirectCode(generateRandomPairingCode())}>
-                生成 8 位码
-              </button>
-            )}
-            <button
-              type="button"
-              className="dsh-ts-btn"
-              disabled={busy || (!snapshot.config.directActive && normalizedCodeLength(directCode) < 8)}
-              onClick={async () => {
-                setBusy(true)
-                try {
-                  const next = await tailscaleApi.direct(!snapshot.config.directActive, directCode)
-                  if (!next.config.directActive) setDirectCode('')
-                  setSnapshot(next)
-                } catch (err) {
-                  setError(String(err))
-                } finally {
-                  setBusy(false)
-                }
-              }}
-            >
-              {snapshot.config.directActive ? '关闭局域网远控' : '开启局域网远控'}
-            </button>
+            <div className="dsh-ts-row">
+              <label className="dsh-ts-field">
+                <span className="dsh-ts-label">{t('serverPairingCodeLabel')}</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  className="dsh-ts-input"
+                  value={serverPairingCode}
+                  disabled={status?.expose.active}
+                  placeholder={t('serverPairingCodePlaceholder')}
+                  onChange={(e) => setServerPairingCode(e.target.value)}
+                />
+              </label>
+              {!status?.expose.active && (
+                <button
+                  type="button"
+                  className="dsh-ts-btn"
+                  style={{ alignSelf: 'flex-end' }}
+                  onClick={() => setServerPairingCode(generateRandomPairingCode())}
+                >
+                  {t('generateCodeButton')}
+                </button>
+              )}
+              {serverPairingCode.trim() && (
+                <button
+                  type="button"
+                  className="dsh-ts-btn"
+                  style={{ alignSelf: 'flex-end' }}
+                  onClick={() => void copyText('serverCode', serverPairingCode.trim())}
+                >
+                  {copiedKey === 'serverCode' ? t('copied') : t('copyCode')}
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -1092,30 +953,15 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             )}
           </div>
         )}
-
-        {status?.expose.active && status.expose.publicUrl && (
-          <div className="dsh-ts-row">
-            <span className="dsh-ts-label">{t('exposedUrlLabel')}:</span>
-            <code className="dsh-ts-code">{status.expose.publicUrl}</code>
-            {status.expose.pairingCodeRequired && (
-              <span className="dsh-ts-badge dsh-ts-badge-ok">{t('pairingProtectedBadge')}</span>
-            )}
-            <button
-              type="button"
-              className="dsh-ts-btn"
-              onClick={() => void copyText('exposeUrl', status.expose.publicUrl!)}
-            >
-              {copiedKey === 'exposeUrl' ? t('copied') : t('copyUrl')}
-            </button>
-          </div>
-        )}
       </section>
 
-      {/* Card 4: Client Mode (Quick tsnet P2P Connect & Peer Discovery) */}
+      {/* Card 4: Client Mode (Tailscale Network Devices — 1-click Request Connection) */}
       <section className="dsh-ts-card">
-        <div>
-          <h3 className="dsh-ts-card-title">{t('clientSection')}</h3>
-          <p className="dsh-ts-card-desc">{t('clientDesc')}</p>
+        <div className="dsh-ts-card-header">
+          <div>
+            <h3 className="dsh-ts-card-title">{t('clientSection')}</h3>
+            <p className="dsh-ts-card-desc">{t('clientDesc')}</p>
+          </div>
         </div>
 
         <label className="dsh-ts-checkbox">
@@ -1136,57 +982,6 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             {t('tailnetOutboundDisabledHint')}
           </div>
         )}
-
-        <div className="dsh-ts-row">
-          <input
-            type="text"
-            className="dsh-ts-input"
-            style={{ flex: 1 }}
-            value={manualTarget}
-            placeholder={t('manualTargetPlaceholder')}
-            disabled={!isRunning || !tailnetOutbound || busy}
-            onChange={(e) => setManualTarget(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && manualTarget.trim()) {
-                const target = manualTarget.trim()
-                const code = manualCode.trim() || undefined
-                void handleRequestRemoteControl({
-                  name: target,
-                  targetUrl: target,
-                  mode: 'tsnet',
-                  pairingCode: code,
-                }).then(() => setManualCode(''))
-              }
-            }}
-          />
-          <input
-            type="text"
-            inputMode="numeric"
-            autoComplete="off"
-            className="dsh-ts-input"
-            placeholder="8 位配对码（可选）"
-            id="dsh-ts-manual-pair"
-            value={manualCode}
-            onChange={(e) => setManualCode(e.target.value)}
-          />
-          <button
-            type="button"
-            className="dsh-ts-btn dsh-ts-btn-primary"
-            disabled={!isRunning || !tailnetOutbound || busy || !manualTarget.trim()}
-            onClick={() => {
-              const target = manualTarget.trim()
-              const code = manualCode.trim() || undefined
-              void handleRequestRemoteControl({
-                name: target,
-                targetUrl: target,
-                mode: 'tsnet',
-                pairingCode: code,
-              }).then(() => setManualCode(''))
-            }}
-          >
-            {t('connectButton')}
-          </button>
-        </div>
 
         {isRunning && (
           <div>
@@ -1217,18 +1012,19 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                 {visiblePeers.map((peer) => {
                   const ping = pingResults[peer.id]
                   const connectUrl = peer.httpsUrl || peer.httpUrl || ''
-                  const paired = rc?.remoteDevices.some(
-                    (d) => d.hasGrant && d.mode === 'tsnet' && d.targetUrl === connectUrl,
+                  const existingDev = rc?.remoteDevices.find(
+                    (d) => d.mode === 'tsnet' && d.targetUrl === connectUrl,
                   )
+                  const isConnected = existingDev?.status === 'connected'
+                  const isPending = existingDev?.status === 'pending-approval'
+                  const isPairedDisconnected = Boolean(existingDev?.hasGrant && !isConnected)
                   const peerIp = peer.tailscaleIPs?.[0] ?? ''
+
                   return (
                     <div key={peer.id} className="dsh-ts-list-item">
                       <div className="dsh-ts-item-main">
                         <div className="dsh-ts-item-title">
                           <span>{peer.hostname}</span>
-                          {peer.isDshCandidate && (
-                            <span className="dsh-ts-badge dsh-ts-badge-accent">{t('peerDshTag')}</span>
-                          )}
                           <span className={peer.online ? 'dsh-ts-badge dsh-ts-badge-ok' : 'dsh-ts-badge'}>
                             <span className="dsh-ts-dot" />
                             {peer.online ? t('peerOnline') : t('peerOffline')}
@@ -1249,25 +1045,36 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                         </div>
                         <div className="dsh-ts-item-sub">
                           {peer.dnsName || peerIp}
-                          {peerIp ? ` · ${peerIp}` : ''}
                           {peer.os ? ` · ${peer.os}` : ''}
                         </div>
                         {ping?.error && <div className="dsh-ts-error">{ping.error}</div>}
                       </div>
                       <div className="dsh-ts-row">
-                        <button
-                          type="button"
-                          className="dsh-ts-btn"
-                          disabled={busy || !peer.online || !tailnetOutbound || pingingTarget === peer.id}
-                          onClick={() => void handlePing(peer)}
-                        >
-                          {t('pingButton')}
-                        </button>
-                        {connectUrl && (
-                          <>
-                            <button
-                              type="button"
-                              className="dsh-ts-btn dsh-ts-btn-primary"
+                        {showClientAdvanced && (
+                          <button
+                            type="button"
+                            className="dsh-ts-btn"
+                            disabled={busy || !peer.online || !tailnetOutbound || pingingTarget === peer.id}
+                            onClick={() => void handlePing(peer)}
+                          >
+                            {t('pingButton')}
+                          </button>
+                        )}
+                        {connectUrl &&
+                          (isConnected ? (
+                            <span className="dsh-ts-badge dsh-ts-badge-ok">
+                              <span className="dsh-ts-dot" />
+                              已连接
+                            </span>
+                          ) : isPending ? (
+                            <span className="dsh-ts-badge dsh-ts-badge-warn">
+                              <span className="dsh-ts-dot" />
+                              等待授权…
+                            </span>
+                          ) : (
+                            <Button
+                              variant={isPairedDisconnected ? 'outline' : 'primary'}
+                              size="sm"
                               disabled={busy || !peer.online || !tailnetOutbound}
                               onClick={() =>
                                 void handleRequestRemoteControl({
@@ -1277,28 +1084,82 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                                 })
                               }
                             >
-                              {paired ? '连接' : '申请远程控制'}
-                            </button>
-                            {!paired && (
-                              <button
-                                type="button"
-                                className="dsh-ts-btn"
-                                onClick={() => {
-                                  setManualTarget(connectUrl)
-                                  document.getElementById('dsh-ts-manual-pair')?.focus()
-                                }}
-                              >
-                                填写配对码
-                              </button>
-                            )}
-                          </>
-                        )}
+                              {isPairedDisconnected ? '重新连接' : '申请连接'}
+                            </Button>
+                          ))}
                       </div>
                     </div>
                   )
                 })}
               </div>
             )}
+          </div>
+        )}
+
+        <div>
+          <button
+            type="button"
+            className="dsh-ts-link-toggle"
+            onClick={() => setShowClientAdvanced((v) => !v)}
+          >
+            {showClientAdvanced ? '▾ ' : '▸ '}
+            高级选项（手动输入地址 / 配对码 / Ping 诊断）
+          </button>
+        </div>
+
+        {showClientAdvanced && (
+          <div className="dsh-ts-form-panel">
+            <div className="dsh-ts-row">
+              <input
+                type="text"
+                className="dsh-ts-input"
+                style={{ flex: 1 }}
+                value={manualTarget}
+                placeholder={t('manualTargetPlaceholder')}
+                disabled={!isRunning || !tailnetOutbound || busy}
+                onChange={(e) => setManualTarget(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && manualTarget.trim()) {
+                    const target = manualTarget.trim()
+                    const code = manualCode.trim() || undefined
+                    void handleRequestRemoteControl({
+                      name: target,
+                      targetUrl: target,
+                      mode: 'tsnet',
+                      pairingCode: code,
+                    }).then(() => setManualCode(''))
+                  }
+                }}
+              />
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                className="dsh-ts-input"
+                style={{ maxWidth: 180 }}
+                placeholder="8 位配对码（可选）"
+                id="dsh-ts-manual-pair"
+                value={manualCode}
+                onChange={(e) => setManualCode(e.target.value)}
+              />
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!isRunning || !tailnetOutbound || busy || !manualTarget.trim()}
+                onClick={() => {
+                  const target = manualTarget.trim()
+                  const code = manualCode.trim() || undefined
+                  void handleRequestRemoteControl({
+                    name: target,
+                    targetUrl: target,
+                    mode: 'tsnet',
+                    pairingCode: code,
+                  }).then(() => setManualCode(''))
+                }}
+              >
+                {t('connectButton')}
+              </Button>
+            </div>
           </div>
         )}
       </section>
@@ -1321,6 +1182,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
               <div key={dev.id} className="dsh-ts-list-item">
                 <div className="dsh-ts-item-main">
                   <div className="dsh-ts-item-title">
+                    <DeviceIcon icon={dev.icon} os={dev.os} name={dev.name} size={15} />
                     <span>{dev.name}</span>
                     <span
                       className={
@@ -1347,6 +1209,23 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                   </div>
                 </div>
                 <div className="dsh-ts-row">
+                  <button
+                    type="button"
+                    className="dsh-ts-btn"
+                    disabled={busy}
+                    onClick={() =>
+                      setEditDeviceTarget({
+                        kind: 'remote',
+                        deviceId: dev.id,
+                        url: dev.targetUrl,
+                        name: dev.name,
+                        icon: dev.icon ?? 'auto',
+                        os: dev.os,
+                      })
+                    }
+                  >
+                    编辑
+                  </button>
                   {dev.hasGrant && dev.status === 'disconnected' && !dev.reconnecting ? (
                     <button
                       type="button"
@@ -1405,6 +1284,18 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
           </div>
         )}
       </section>
+
+      <EditDeviceModal
+        target={editDeviceTarget}
+        busy={busy}
+        onClose={() => setEditDeviceTarget(null)}
+        onSave={handleSaveDeviceProfile}
+        onRemove={
+          editDeviceTarget?.kind === 'remote' && editDeviceTarget.deviceId
+            ? () => handleRemoveRemoteDevice(editDeviceTarget.deviceId!)
+            : undefined
+        }
+      />
     </div>
   )
 }

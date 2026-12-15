@@ -29,6 +29,7 @@ let pollTimer: number | null = null
 let refCount = 0
 let openRemotePanelFn: (() => void) | null = null
 let returnToLocalPanelFn: (() => void) | null = null
+let openLocalSessionFn: ((sessionId: string) => void) | null = null
 
 function notify(): void {
   for (const fn of listeners) {
@@ -57,9 +58,28 @@ export function bindLayoutNavigation(callbacks: {
   }
 }
 
+export function bindLocalSessionOpener(fn: (sessionId: string) => void): () => void {
+  openLocalSessionFn = fn
+  return () => {
+    openLocalSessionFn = null
+  }
+}
+
+export function openLocalSession(sessionId: string): void {
+  setState({ active: null })
+  returnToLocalPanelFn?.()
+  openLocalSessionFn?.(sessionId)
+}
+
 export function selectRemoteSession(selection: ActiveRemoteSelection): void {
   setState({ active: selection })
   openRemotePanelFn?.()
+}
+
+export function clearRemoteSelection(): void {
+  if (state.active !== null) {
+    setState({ active: null })
+  }
 }
 
 export function returnToLocalConversation(): void {

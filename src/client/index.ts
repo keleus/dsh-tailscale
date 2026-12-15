@@ -16,7 +16,11 @@ import { IncomingAuthOverlay } from './IncomingAuthOverlay.js'
 import { en, zh, type TailscaleLocaleKey } from './locales.js'
 import { RemoteSessionPanel } from './RemoteSessionPanel.js'
 import { RemoteSidebarTree } from './RemoteSidebarTree.js'
-import { bindLayoutNavigation } from './remote-store.js'
+import {
+  bindLayoutNavigation,
+  bindLocalSessionOpener,
+  clearRemoteSelection,
+} from './remote-store.js'
 import { TailscaleSettings } from './TailscaleSettings.js'
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
@@ -38,11 +42,11 @@ export function apply(ctx: Context): void {
     'dsh-tailscale: locale dictionaries',
   )
 
-  // Bind main-panel switching when `layout` service is present
+  // Bind main-panel switching & active panel observation when `layout` service is present
   ctx.inject(['layout'], (scope) => {
     scope.effect(
-      () =>
-        bindLayoutNavigation({
+      () => {
+        const unbind = bindLayoutNavigation({
           openRemotePanel: () => {
             try {
               scope.layout.selectPanel(REMOTE_MAIN_PANEL_ID)
@@ -57,8 +61,51 @@ export function apply(ctx: Context): void {
               // ignore
             }
           },
-        }),
+        })
+
+        // Clear remote session highlight whenever user switches to local conversation or another panel
+        const panelInfo = (
+          scope.layout as unknown as {
+            panelInfo?: {
+              getSnapshot?: () => { activePanelId?: string | null }
+              subscribe?: (fn: () => void) => () => void
+            }
+          }
+        ).panelInfo
+        const unsubPanel = panelInfo?.subscribe?.(() => {
+          const activeId = panelInfo.getSnapshot?.()?.activePanelId
+          if (activeId !== REMOTE_MAIN_PANEL_ID) {
+            clearRemoteSelection()
+          }
+        })
+
+        return () => {
+          unsubPanel?.()
+          unbind()
+        }
+      },
       'dsh-tailscale: layout navigation bridge',
+    )
+  })
+
+  // Optional bridge to open newly created local scratch ("无项目") sessions directly in DSH's native Conversation view
+  ctx.inject(['uiWorkspace'] as never, (scope) => {
+    const uiWorkspace = (
+      scope as unknown as {
+        uiWorkspace?: { openSession?: (sessionId: string) => void }
+      }
+    ).uiWorkspace
+    if (!uiWorkspace?.openSession) return
+    scope.effect(
+      () =>
+        bindLocalSessionOpener((sessionId) => {
+          try {
+            uiWorkspace.openSession?.(sessionId)
+          } catch {
+            // ignore
+          }
+        }),
+      'dsh-tailscale: local session opener bridge',
     )
   })
 

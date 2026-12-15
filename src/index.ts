@@ -4,7 +4,7 @@
  * or system DNS modifications.
  */
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import { access, mkdir, readFile, writeFile, rename } from 'node:fs/promises'
 import { homedir, hostname as osHostname } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -14,15 +14,17 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { registerTailscaleRoutes } from './api-routes.js'
 import { ConnectionsStore, probeDirectConnection } from './connections-store.js'
+import { detectPrimaryLanIpv4, ensureLanTlsIdentity } from './lan-tls.js'
 import { PairingStore } from './pairing-store.js'
 import { isValidPairingCode } from './rc-protocol.js'
-import { RemoteControlClient } from './remote-control-client.js'
+import { RemoteControlClient, normalizeDeviceIcon } from './remote-control-client.js'
 import { RemoteControlHost } from './remote-control-host.js'
 import { SidecarManager } from './sidecar-manager.js'
 import type {
   ConnectedRemoteDevice,
   ConnectionMode,
   ConnectionTestResult,
+  DeviceIconId,
   IncomingAuthRequest,
   LoginParams,
   NodeStatus,
@@ -62,6 +64,14 @@ interface PersistedPreferences {
   preferHttps?: boolean
   tailnetOutbound?: boolean
   tsnetEnabled?: boolean
+  deviceName?: string
+  deviceIcon?: DeviceIconId
+}
+
+function generateLanPairingCode(): string {
+  const a = String(randomInt(0, 10000)).padStart(4, '0')
+  const b = String(randomInt(0, 10000)).padStart(4, '0')
+  return `${a}-${b}`
 }
 
 async function hasSavedTsnetState(tsnetStateDir: string): Promise<boolean> {
@@ -164,6 +174,9 @@ export class TailscaleService extends Service {
       store: this.store,
       ctx,
       getNodeHostname: () => this.effectiveHostname(),
+      getCustomDeviceName: () => this.prefs.deviceName,
+      getCustomDeviceIcon: () => this.prefs.deviceIcon,
+      scratchRootDir: join(this.baseDir, 'scratch'),
     })
 
     this.sidecar.on('state', (status: NodeStatus) => {
@@ -219,8 +232,8 @@ export class TailscaleService extends Service {
     }, 'dsh-tailscale: routes and sidecar lifecycle')
 
     const direct = this.store.get<SavedListeners>('listeners')?.direct
-    if (direct && direct.origin === this.pluginConfig.directOrigin) {
-      await this.directListener(true, direct.pairingCode).catch(() =>
+    if (direct && (!this.pluginConfig.directOrigin || direct.origin === this.pluginConfig.directOrigin)) {
+      await this.directListener(true, direct.pairingCode, direct.origin).catch(() =>
         this.owner.logger?.warn?.('LAN listener restore failed'),
       )
     }
@@ -288,13 +301,15 @@ export class TailscaleService extends Service {
   private async loadPreferences(): Promise<void> {
     try {
       const raw = JSON.parse(await readFile(this.prefsPath, 'utf8'))
-      const { hostname, controlUrl, preferHttps, tailnetOutbound, tsnetEnabled } = raw
+      const { hostname, controlUrl, preferHttps, tailnetOutbound, tsnetEnabled, deviceName, deviceIcon } = raw
       this.prefs = {
         hostname,
         controlUrl,
         preferHttps,
         ...(typeof tailnetOutbound === 'boolean' ? { tailnetOutbound } : {}),
         tsnetEnabled,
+        ...(typeof deviceName === 'string' && deviceName.trim() ? { deviceName: deviceName.trim().slice(0, 64) } : {}),
+        ...(deviceIcon ? { deviceIcon: normalizeDeviceIcon(deviceIcon) } : {}),
         autoExpose:
           raw.autoExpose === false || raw.exposeActive === false || raw.serverPairingCode ? false : undefined,
       }
@@ -365,8 +380,13 @@ export class TailscaleService extends Service {
         autoExpose: this.effectiveAutoExpose(),
         preferHttps: this.effectivePreferHttps(),
         tailnetOutbound: this.effectiveTailnetOutbound(),
-        directOrigin: this.pluginConfig.directOrigin,
+        directOrigin: this.remoteHost.getDirectOrigin() ?? this.pluginConfig.directOrigin,
         directActive: this.remoteHost.directActive,
+        directPairingCode: this.remoteHost.getDirectPairingCode(),
+        directCertFingerprint: this.remoteHost.getDirectCertFingerprint(),
+        deviceName: this.remoteHost.getDeviceName(),
+        deviceIcon: this.remoteHost.getDeviceIcon(),
+        scratchRootDir: join(this.baseDir, 'scratch'),
       },
       recentLogs: this.sidecar.getRecentLogs(),
     }
@@ -375,12 +395,45 @@ export class TailscaleService extends Service {
   getRemoteControlState(): RemoteControlStateSnapshot {
     return {
       deviceName: this.remoteHost.getDeviceName(),
+      deviceIcon: this.remoteHost.getDeviceIcon(),
       os: this.remoteHost.getOsName(),
       remoteControlOrigin: this.remoteHost.getOrigin(),
       incomingRequests: this.remoteHost.getIncomingRequests(),
       authorizedControllers: this.remoteHost.getAuthorizedControllers(),
       remoteDevices: this.remoteClient.listDevices(),
     }
+  }
+
+  async updateLocalDeviceProfile(patch: {
+    name?: string
+    icon?: DeviceIconId
+  }): Promise<{ snapshot: TailscaleApiSnapshot; state: RemoteControlStateSnapshot }> {
+    const nextPatch: Partial<PersistedPreferences> = {}
+    if (patch.name !== undefined) {
+      const cleaned = patch.name.trim().slice(0, 64)
+      nextPatch.deviceName = cleaned || undefined
+    }
+    if (patch.icon !== undefined) {
+      const icon = normalizeDeviceIcon(patch.icon)
+      nextPatch.deviceIcon = icon === 'auto' ? undefined : icon
+    }
+    await this.savePreferences(nextPatch)
+    return {
+      snapshot: await this.getSnapshot(),
+      state: this.getRemoteControlState(),
+    }
+  }
+
+  updateRemoteDeviceProfile(
+    deviceId: string,
+    patch: { name?: string; icon?: DeviceIconId },
+  ): { device: ConnectedRemoteDevice; state: RemoteControlStateSnapshot } {
+    const device = this.remoteClient.updateDeviceProfile(deviceId, patch)
+    return { device, state: this.getRemoteControlState() }
+  }
+
+  async createLocalScratchSession(): Promise<{ sessionId: string; cwd?: string }> {
+    return this.remoteHost.createLocalScratchSession()
   }
 
   async decideIncomingAuth(
@@ -510,21 +563,54 @@ export class TailscaleService extends Service {
     })
   }
 
-  directListener(enabled: boolean, code: string) {
+  directListener(enabled: boolean, code = '', preferredOrigin?: string) {
     return this.exclusive(async () => {
-      const { directOrigin: origin, directCertFile: certFile, directKeyFile: keyFile } = this.pluginConfig
+      const { directOrigin: cfgOrigin, directCertFile: certFile, directKeyFile: keyFile } = this.pluginConfig
       if (!enabled) {
         await this.remoteHost.stopDirect()
         this.saveListeners({ direct: undefined })
       } else {
-        if (!origin || !certFile || !keyFile) throw new Error('Configure a direct HTTPS listener first')
-        const trimmedCode = code.trim()
-        await this.remoteHost.startDirect({ origin, certFile, keyFile }, trimmedCode)
-        try {
-          this.saveListeners({ direct: { origin, pairingCode: trimmedCode } })
-        } catch (err) {
-          await this.remoteHost.stopDirect()
-          throw err
+        const trimmedCode = code.trim() || generateLanPairingCode()
+        if (cfgOrigin && certFile && keyFile) {
+          const started = await this.remoteHost.startDirect({ origin: cfgOrigin, certFile, keyFile }, trimmedCode)
+          try {
+            this.saveListeners({ direct: { origin: started.origin, pairingCode: trimmedCode } })
+          } catch (err) {
+            await this.remoteHost.stopDirect()
+            throw err
+          }
+        } else {
+          // Zero-config LAN direct mode: auto-detect private LAN IPv4 & auto-generate/persist self-signed ECDSA TLS cert.
+          let targetOrigin = cfgOrigin || preferredOrigin
+          let bindIp = ''
+          if (targetOrigin) {
+            try {
+              const u = new URL(targetOrigin)
+              bindIp = u.hostname.replace(/^\[|\]$/g, '')
+            } catch {
+              targetOrigin = undefined
+            }
+          }
+          if (!targetOrigin || !bindIp) {
+            bindIp = detectPrimaryLanIpv4()
+            targetOrigin = `https://${bindIp}:0`
+          }
+          const tlsIdentity = await ensureLanTlsIdentity(this.baseDir, bindIp)
+          const started = await this.remoteHost.startDirect(
+            {
+              origin: targetOrigin,
+              certPem: tlsIdentity.certPem,
+              keyPem: tlsIdentity.keyPem,
+              fingerprint256: tlsIdentity.fingerprint256,
+            },
+            trimmedCode,
+          )
+          try {
+            this.saveListeners({ direct: { origin: started.origin, pairingCode: trimmedCode } })
+          } catch (err) {
+            await this.remoteHost.stopDirect()
+            throw err
+          }
         }
       }
       return this.getSnapshot()

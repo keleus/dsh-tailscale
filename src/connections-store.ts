@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { request as httpsRequest } from 'node:https'
 import { BlockList, isIP } from 'node:net'
 import { dirname } from 'node:path'
+import { isPrivateLanAddress } from './lan-tls.js'
 import type { ConnectionMode, ConnectionTestResult, SaveConnectionInput, SavedConnection } from './types.js'
 
 const tailscaleCgnat = new BlockList()
@@ -196,7 +198,39 @@ export async function probeDirectConnection(
 ): Promise<ConnectionTestResult> {
   const normalized = normalizeTargetUrl(targetUrl, 'direct')
   const isHttps = normalized.startsWith('https://')
+  const u = new URL(normalized)
+  const ip = u.hostname.replace(/^\[|\]$/g, '')
   const started = performance.now()
+
+  if (isHttps && isPrivateLanAddress(ip)) {
+    return new Promise<ConnectionTestResult>((resolveProbe) => {
+      const req = httpsRequest(
+        {
+          hostname: ip,
+          port: u.port ? Number(u.port) : 443,
+          path: '/',
+          method: 'HEAD',
+          headers: { host: u.host },
+          rejectUnauthorized: false,
+          timeout: timeoutMs,
+        },
+        (res) => {
+          res.resume()
+          const latencyMs = Math.round((performance.now() - started) * 10) / 10
+          resolveProbe({ reachable: true, status: res.statusCode, isHttps, latencyMs })
+        },
+      )
+      req.on('timeout', () => {
+        req.destroy(new Error('Connection timed out'))
+      })
+      req.on('error', (err) => {
+        const latencyMs = Math.round((performance.now() - started) * 10) / 10
+        resolveProbe({ reachable: false, isHttps, latencyMs, error: err.message })
+      })
+      req.end()
+    })
+  }
+
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
 

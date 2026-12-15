@@ -82,8 +82,8 @@ export const en = {
   editButton: 'Edit',
   deleteButton: 'Delete',
   httpPlainWarning: 'WireGuard only',
-  clientSection: 'Embedded tsnet — Quick P2P Connect & Peer Discovery',
-  clientDesc: 'Choose a verified tailnet peer. The remote device must approve pairing.',
+  clientSection: 'Tailscale Network Devices',
+  clientDesc: 'Click Request Connection on any device in your tailnet; a waiting prompt appears in the top-right corner.',
   tailnetOutboundLabel: 'Connect to other Tailnet nodes via embedded tsnet',
   tailnetOutboundDesc:
     'Allows dialing .ts.net and Tailscale peers directly through this plugin’s userspace tsnet without installing the system Tailscale client or OS MagicDNS.',
@@ -194,8 +194,8 @@ export const zh: Record<TailscaleLocaleKey, string> = {
   editButton: '编辑',
   deleteButton: '删除',
   httpPlainWarning: '仅 WireGuard 加密',
-  clientSection: '内置 tsnet —— 节点发现与快速 P2P 连接',
-  clientDesc: '选择 Tailnet 节点或输入节点地址，等待对方确认配对。设备名称只供参考。',
+  clientSection: 'Tailscale 网络设备',
+  clientDesc: '点击设备右侧「申请连接」，右上角将弹出等待授权提示，对方确认后即可直接控制。',
   tailnetOutboundLabel: '通过内置 tsnet 出站连接其他节点（无需系统 Tailscale）',
   tailnetOutboundDesc:
     '开启后，即使本机未安装系统级 Tailscale 客户端或未配置系统 MagicDNS，也可直接经由插件内置的用户态 tsnet 拨号访问其他 Tailnet 节点。',
@@ -204,7 +204,7 @@ export const zh: Record<TailscaleLocaleKey, string> = {
   autoSwitchedTsnetHint:
     '已自动识别为 Tailscale 节点地址并切换为「内置 tsnet」模式，无需系统 Tailscale 或 MagicDNS。',
   manualTargetPlaceholder: 'https://dsh-server.your-tailnet.ts.net',
-  connectButton: '申请配对',
+  connectButton: '申请连接',
   disconnectButton: '断开连接',
   peersTitle: '发现的 DSH 节点',
   peersTitleAll: '全部 Tailnet 设备',

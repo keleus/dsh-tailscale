@@ -1,6 +1,7 @@
 import type { PairingStore } from './pairing-store.js'
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { createServer as createTlsServer, type Server as TlsServer } from 'node:https'
 import { BlockList, isIP } from 'node:net'
 import {
@@ -18,12 +19,16 @@ import { hostname as osHostname, platform as osPlatform } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import type {
   AuthorizedController,
+  DeviceIconId,
   ForwardedApprovalRequest,
   ForwardedQuestionItem,
   ForwardedQuestionRequest,
   IncomingAuthRequest,
   RemoteDeviceTree,
+  RemoteModelOption,
+  RemotePermissionOption,
   RemoteProjectNode,
+  RemoteSessionControls,
   RemoteSessionDetail,
   RemoteSessionEventItem,
   RemoteSessionNode,
@@ -51,8 +56,11 @@ directNetworks.addSubnet('fc00::', 7, 'ipv6')
 
 export interface DirectListener {
   origin: string
-  certFile: string
-  keyFile: string
+  certFile?: string
+  keyFile?: string
+  certPem?: string
+  keyPem?: string
+  fingerprint256?: string
 }
 
 interface PendingApprovalEntry {
@@ -184,10 +192,15 @@ function extractDisplayReason(req: Record<string, unknown>): string | undefined 
 export class RemoteControlHost {
   private readonly ctx: Context
   private readonly getNodeHostname: () => string
+  private readonly getCustomDeviceName?: () => string | undefined
+  private readonly getCustomDeviceIcon?: () => DeviceIconId | undefined
+  private readonly scratchRootDir?: string
   private bridgeKey = ''
   private pairingCode = ''
   private direct: TlsServer | null = null
   private directCode = ''
+  private directOriginValue: string | undefined
+  private directFingerprintValue: string | undefined
   private readonly replay = new Map<string, number>()
   private readonly limits = new Map<string, { count: number; until: number }>()
   private active = 0
@@ -202,10 +215,20 @@ export class RemoteControlHost {
 
   private readonly store?: PairingStore
   private epoch = ''
-  constructor(options: { store?: PairingStore; ctx: Context; getNodeHostname: () => string }) {
+  constructor(options: {
+    store?: PairingStore
+    ctx: Context
+    getNodeHostname: () => string
+    getCustomDeviceName?: () => string | undefined
+    getCustomDeviceIcon?: () => DeviceIconId | undefined
+    scratchRootDir?: string
+  }) {
     this.store = options.store
     this.ctx = options.ctx
     this.getNodeHostname = options.getNodeHostname
+    this.getCustomDeviceName = options.getCustomDeviceName
+    this.getCustomDeviceIcon = options.getCustomDeviceIcon
+    this.scratchRootDir = options.scratchRootDir
   }
 
   enableBridge(code = ''): string {
@@ -243,30 +266,52 @@ export class RemoteControlHost {
     return Boolean(this.direct?.listening)
   }
 
-  async startDirect(config: DirectListener, rawCode: string): Promise<void> {
+  getDirectOrigin(): string | undefined {
+    return this.direct?.listening ? this.directOriginValue : undefined
+  }
+
+  getDirectPairingCode(): string | undefined {
+    return this.direct?.listening && this.directCode ? this.directCode : undefined
+  }
+
+  getDirectCertFingerprint(): string | undefined {
+    return this.direct?.listening ? this.directFingerprintValue : undefined
+  }
+
+  async startDirect(config: DirectListener, rawCode: string): Promise<{ origin: string; port: number }> {
     const code = rawCode.trim()
     const u = new URL(config.origin)
     const ip = u.hostname.replace(/^\[|\]$/g, '')
+    const requestedPort = u.port ? Number(u.port) : 0
     if (
       u.protocol !== 'https:' ||
       !isIP(ip) ||
       !directNetworks.check(ip, isIP(ip) === 6 ? 'ipv6' : 'ipv4') ||
-      u.origin !== config.origin ||
-      !u.port ||
+      !Number.isInteger(requestedPort) ||
+      requestedPort < 0 ||
+      requestedPort > 65535 ||
       !isValidPairingCode(code) ||
       this.direct
     )
       throw new Error(
-        'Direct mode requires a specific HTTPS IP:port and an 8-digit (or 8–128 character) pairing code',
+        'Direct mode requires a private LAN HTTPS IP and an 8-digit (or 8–128 character) pairing code',
       )
+
+    const key = config.keyPem ?? (config.keyFile ? await readFile(config.keyFile) : undefined)
+    const cert = config.certPem ?? (config.certFile ? await readFile(config.certFile) : undefined)
+    if (!key || !cert) {
+      throw new Error('TLS certificate and private key are required for direct mode')
+    }
+
+    let boundHost = ''
     const srv = createTlsServer(
       {
-        key: await readFile(config.keyFile),
-        cert: await readFile(config.certFile),
+        key,
+        cert,
         minVersion: 'TLSv1.2',
       },
       (req, res) => {
-        if (req.headers.host !== u.host || this.direct !== srv) {
+        if (!boundHost || req.headers.host !== boundHost || this.direct !== srv) {
           res.writeHead(403).end()
           return
         }
@@ -274,21 +319,45 @@ export class RemoteControlHost {
       },
     )
     this.harden(srv)
-    await new Promise<void>((ok, fail) => {
-      srv.once('error', fail)
-      srv.listen(Number(u.port), ip, () => {
-        srv.off('error', fail)
-        ok()
+    const listenOnPort = (port: number) =>
+      new Promise<number>((ok, fail) => {
+        srv.once('error', fail)
+        srv.listen(port, ip, () => {
+          srv.off('error', fail)
+          const addr = srv.address() as AddressInfo | null
+          ok(addr?.port ?? port)
+        })
       })
-    })
+
+    let actualPort: number
+    try {
+      actualPort = await listenOnPort(requestedPort)
+    } catch (err) {
+      // If a previously saved ephemeral port is busy on restart, fall back to a fresh free port
+      if (requestedPort !== 0 && !config.certFile && (err as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+        actualPort = await listenOnPort(0)
+      } else {
+        throw err
+      }
+    }
+
+    const formattedIp = isIP(ip) === 6 ? `[${ip}]` : ip
+    boundHost = `${formattedIp}:${actualPort}`
+    const actualOrigin = `https://${boundHost}`
+
     this.directCode = code
+    this.directOriginValue = actualOrigin
+    this.directFingerprintValue = config.fingerprint256
     this.direct = srv
+    return { origin: actualOrigin, port: actualPort }
   }
 
   async stopDirect(): Promise<void> {
     const srv = this.direct
     this.direct = null
     this.directCode = ''
+    this.directOriginValue = undefined
+    this.directFingerprintValue = undefined
     this.clearPending('direct:')
     if (srv)
       await new Promise<void>((done) => {
@@ -302,7 +371,12 @@ export class RemoteControlHost {
   }
 
   getDeviceName(): string {
-    return friendlyDeviceName()
+    const custom = this.getCustomDeviceName?.()?.trim()
+    return custom || friendlyDeviceName()
+  }
+
+  getDeviceIcon(): DeviceIconId {
+    return this.getCustomDeviceIcon?.() || 'auto'
   }
 
   getOsName(): string {
@@ -753,6 +827,21 @@ export class RemoteControlHost {
         if (!sid) break
         await this.cancelLocalSession(sid)
         return finish({ cancelled: true })
+      case 'setPermission':
+        if (!sid || typeof args.preset !== 'string' || !args.preset.trim()) break
+        await this.setLocalSessionPermission(sid, args.preset.trim())
+        return finish({ updated: true })
+      case 'selectModel':
+        if (!sid || typeof args.provider !== 'string' || typeof args.model !== 'string') break
+        await this.selectLocalSessionModel(
+          sid,
+          args.provider.trim(),
+          args.model.trim(),
+          typeof args.reasoningEffort === 'string' && args.reasoningEffort.trim()
+            ? args.reasoningEffort.trim()
+            : undefined,
+        )
+        return finish({ updated: true })
       case 'approval': {
         const entry = this.pendingApprovals.get(String(args.approvalId))
         if (!entry || (args.decision !== 'allowed-once' && args.decision !== 'rejected')) break
@@ -884,6 +973,7 @@ export class RemoteControlHost {
       projects.unshift({
         workspaceId: '__unassigned__',
         title: '无项目',
+        path: this.scratchRootDir,
         isUnassigned: true,
         sessions: unassigned,
       })
@@ -891,6 +981,7 @@ export class RemoteControlHost {
 
     return {
       deviceName: this.getDeviceName(),
+      deviceIcon: this.getDeviceIcon(),
       hostname: this.getNodeHostname(),
       os: this.getOsName(),
       updatedAt: new Date().toISOString(),
@@ -975,6 +1066,7 @@ export class RemoteControlHost {
     const pendingQuestions = [...this.pendingQuestions.values()]
       .filter((e) => e.request.sessionId === sessionId)
       .map((e) => e.request)
+    const controls = await this.readSessionControls(sessionId)
 
     return {
       sessionId,
@@ -984,13 +1076,217 @@ export class RemoteControlHost {
       events,
       pendingApprovals,
       pendingQuestions,
+      ...(controls ? { controls } : {}),
     }
+  }
+
+  private async readSessionControls(sessionId: string): Promise<RemoteSessionControls | undefined> {
+    const anyCtx = this.ctx as unknown as { get?: (name: string) => unknown }
+    const controls: RemoteSessionControls = {}
+
+    const sessionController = anyCtx.get?.('sessionController') as
+      | {
+          projections?: (
+            req: { sessionId: string },
+            signal: AbortSignal,
+          ) => Promise<{
+            baseline?: { values?: Record<string, unknown> }
+            hints?: { values?: Record<string, unknown> }
+            values?: Record<string, unknown>
+          } | null>
+        }
+      | undefined
+
+    if (sessionController?.projections) {
+      try {
+        const res = await sessionController.projections({ sessionId }, AbortSignal.timeout(3000))
+        const values = res?.baseline?.values ?? res?.hints?.values ?? res?.values ?? {}
+        const perms = values.permissions as { preset?: unknown; value?: unknown } | string | undefined
+        if (typeof perms === 'string' && perms) {
+          controls.permissionPreset = perms
+        } else if (perms && typeof perms === 'object') {
+          const p = perms.preset ?? perms.value
+          if (typeof p === 'string' && p) controls.permissionPreset = p
+        }
+        const plan = values.plan as { active?: unknown; pending?: unknown } | undefined
+        if (plan && typeof plan === 'object') {
+          const active = Boolean(plan.active)
+          controls.planActive = Boolean(plan.pending) ? !active : active
+        }
+        const ms = values.modelSelection as
+          | { provider?: unknown; model?: unknown; reasoningEffort?: unknown }
+          | undefined
+        if (ms && typeof ms.provider === 'string' && typeof ms.model === 'string') {
+          controls.model = {
+            provider: ms.provider,
+            model: ms.model,
+            ...(typeof ms.reasoningEffort === 'string' ? { reasoningEffort: ms.reasoningEffort } : {}),
+          }
+        }
+      } catch {
+        // projections may be absent in minimal test hosts
+      }
+    }
+
+    const permissionPresets = anyCtx.get?.('permissionPresets') as
+      | {
+          catalog?: () => {
+            options?: Array<{ value?: unknown; name?: unknown; description?: unknown }>
+            defaultPreset?: unknown
+          }
+        }
+      | undefined
+    if (permissionPresets?.catalog) {
+      try {
+        const cat = permissionPresets.catalog()
+        if (Array.isArray(cat?.options) && cat.options.length > 0) {
+          const opts: RemotePermissionOption[] = []
+          for (const opt of cat.options) {
+            if (typeof opt?.value === 'string' && opt.value) {
+              opts.push({
+                value: opt.value,
+                name: typeof opt.name === 'string' && opt.name ? opt.name : opt.value,
+                ...(typeof opt.description === 'string' ? { description: opt.description } : {}),
+              })
+            }
+          }
+          if (opts.length > 0) controls.permissionOptions = opts
+        }
+        if (!controls.permissionPreset && typeof cat?.defaultPreset === 'string') {
+          controls.permissionPreset = cat.defaultPreset
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const llm = anyCtx.get?.('llm') as
+      | {
+          listProviders?: () => Array<{ id: string; name?: string }>
+          listModels?: (providerId: string) => Promise<Array<{ id: string; name?: string }>>
+          resolveModelInfo?: (
+            providerId: string,
+            modelId: string,
+          ) => Promise<{ reasoning?: { efforts?: Array<{ id: string; name: string }> } }>
+        }
+      | undefined
+    if (llm?.listProviders && llm?.listModels) {
+      try {
+        const providers = llm.listProviders()
+        const modelOptions: RemoteModelOption[] = []
+        for (const prov of providers) {
+          try {
+            const models = await llm.listModels(prov.id)
+            for (const m of models) {
+              let reasoningEfforts: Array<{ id: string; name: string }> | undefined
+              if (llm.resolveModelInfo) {
+                try {
+                  const info = await llm.resolveModelInfo(prov.id, m.id)
+                  if (Array.isArray(info?.reasoning?.efforts) && info.reasoning.efforts.length > 0) {
+                    reasoningEfforts = info.reasoning.efforts.map((e) => ({ id: e.id, name: e.name }))
+                  }
+                } catch {
+                  // ignore per-model info failure
+                }
+              }
+              modelOptions.push({
+                provider: prov.id,
+                providerName: prov.name || prov.id,
+                id: m.id,
+                name: m.name || m.id,
+                ...(reasoningEfforts ? { reasoningEfforts } : {}),
+              })
+            }
+          } catch {
+            // ignore provider failure
+          }
+        }
+        if (modelOptions.length > 0) controls.modelOptions = modelOptions
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!controls.model) {
+      const defaultModel = anyCtx.get?.('agentDefaultModel') as
+        | { currentSelection?: () => { provider?: string; model?: string; reasoningEffort?: string } | undefined }
+        | undefined
+      try {
+        const sel = defaultModel?.currentSelection?.()
+        if (sel?.provider && sel?.model) {
+          controls.model = {
+            provider: sel.provider,
+            model: sel.model,
+            ...(sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}),
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return Object.keys(controls).length > 0 ? controls : undefined
+  }
+
+  private async setLocalSessionPermission(sessionId: string, preset: string): Promise<void> {
+    const anyCtx = this.ctx as unknown as { get?: (name: string) => unknown }
+    const permissionPresets = anyCtx.get?.('permissionPresets') as
+      | { set?: (req: { sessionId: string; preset: string }) => Promise<unknown> }
+      | undefined
+    if (permissionPresets?.set) {
+      await permissionPresets.set({ sessionId, preset })
+      return
+    }
+    await this.sendPromptToLocalSession(sessionId, `/permission ${preset}`)
+  }
+
+  private async selectLocalSessionModel(
+    sessionId: string,
+    provider: string,
+    model: string,
+    reasoningEffort?: string,
+  ): Promise<void> {
+    const anyCtx = this.ctx as unknown as { get?: (name: string) => unknown }
+    const sessionController = anyCtx.get?.('sessionController') as
+      | {
+          selectModel?: (req: {
+            sessionId: string
+            provider: string
+            model: string
+            reasoningEffort?: string
+          }) => Promise<unknown>
+        }
+      | undefined
+    if (!sessionController?.selectModel) {
+      throw new Error('sessionController.selectModel is not available on this host')
+    }
+    await sessionController.selectModel({
+      sessionId,
+      provider,
+      model,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    })
+  }
+
+  private async allocateScratchDir(): Promise<string | undefined> {
+    if (!this.scratchRootDir) return undefined
+    const now = new Date()
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+    const shortId = randomBytes(3).toString('hex')
+    const dir = join(this.scratchRootDir, `session-${stamp}-${shortId}`)
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    return dir
+  }
+
+  async createLocalScratchSession(): Promise<{ sessionId: string; cwd?: string }> {
+    return this.createLocalSession({})
   }
 
   private async createLocalSession(params: {
     workspaceId?: string
     cwd?: string
-  }): Promise<{ sessionId: string; workspaceId?: string }> {
+  }): Promise<{ sessionId: string; workspaceId?: string; cwd?: string }> {
     const anyCtx = this.ctx as unknown as {
       get?: (name: string) => unknown
     }
@@ -1003,24 +1299,26 @@ export class RemoteControlHost {
       throw new Error('sessionController service is not available on this host')
     }
 
-    let cwd = params.cwd
     const workspaceId =
       params.workspaceId && params.workspaceId !== '__unassigned__' ? params.workspaceId : undefined
-    if (!cwd && workspaceId) {
-      const workspaceRegistry = anyCtx.get?.('workspaceRegistry') as
-        | { get?: (id: string) => { path?: string } | undefined }
-        | undefined
-      cwd = workspaceRegistry?.get?.(workspaceId)?.path
+
+    // DSH's session.create accepts `workspaceId` OR `cwd`, never both.
+    if (workspaceId) {
+      const created = await sessionController.create({ workspaceId })
+      if (!created?.sessionId) {
+        throw new Error('failed to create remote session')
+      }
+      return { sessionId: String(created.sessionId), workspaceId }
     }
 
-    const created = await sessionController.create({
-      ...(workspaceId ? { workspaceId } : {}),
-      ...(cwd ? { cwd } : {}),
-    })
+    // Unassigned ("无项目") session: allocate a dedicated per-session subdirectory under scratchRootDir
+    // so each freeform session executes in its own isolated folder (matching other agent harnesses).
+    const isolatedCwd = (await this.allocateScratchDir()) ?? params.cwd
+    const created = await sessionController.create(isolatedCwd ? { cwd: isolatedCwd } : {})
     if (!created?.sessionId) {
       throw new Error('failed to create remote session')
     }
-    return { sessionId: String(created.sessionId), workspaceId }
+    return { sessionId: String(created.sessionId), ...(isolatedCwd ? { cwd: isolatedCwd } : {}) }
   }
 
   private async sendPromptToLocalSession(sessionId: string, text: string): Promise<void> {

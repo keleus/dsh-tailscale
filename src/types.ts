@@ -2,6 +2,16 @@
 
 export type ConnectionMode = 'direct' | 'tsnet'
 
+export type DeviceIconId =
+  | 'auto'
+  | 'mac-mini'
+  | 'macbook'
+  | 'desktop'
+  | 'windows'
+  | 'linux'
+  | 'server'
+  | 'apple'
+
 export interface SelfInfo {
   id: string
   hostname: string
@@ -165,6 +175,11 @@ export interface TailscaleApiSnapshot {
     tailnetOutbound: boolean
     directOrigin?: string
     directActive: boolean
+    directPairingCode?: string
+    directCertFingerprint?: string
+    deviceName: string
+    deviceIcon: DeviceIconId
+    scratchRootDir: string
   }
   recentLogs: SidecarLogEntry[]
 }
@@ -219,6 +234,7 @@ export interface RemoteProjectNode {
 
 export interface RemoteDeviceTree {
   deviceName: string
+  deviceIcon?: DeviceIconId
   hostname: string
   os: string
   updatedAt: string
@@ -230,6 +246,8 @@ export type RemoteDeviceStatus = 'disconnected' | 'pending-approval' | 'connecte
 export interface ConnectedRemoteDevice {
   id: string
   name: string
+  customName?: boolean
+  icon?: DeviceIconId
   hostname: string
   os: string
   mode: ConnectionMode
@@ -283,6 +301,32 @@ export interface RemoteSessionEventItem {
   data: unknown
 }
 
+export interface RemotePermissionOption {
+  value: string
+  name: string
+  description?: string
+}
+
+export interface RemoteModelOption {
+  provider: string
+  providerName: string
+  id: string
+  name: string
+  reasoningEfforts?: Array<{ id: string; name: string }>
+}
+
+export interface RemoteSessionControls {
+  permissionPreset?: string
+  permissionOptions?: RemotePermissionOption[]
+  planActive?: boolean
+  model?: {
+    provider: string
+    model: string
+    reasoningEffort?: string
+  }
+  modelOptions?: RemoteModelOption[]
+}
+
 export interface RemoteSessionDetail {
   sessionId: string
   title: string
@@ -292,12 +336,14 @@ export interface RemoteSessionDetail {
   events: RemoteSessionEventItem[]
   pendingApprovals: ForwardedApprovalRequest[]
   pendingQuestions: ForwardedQuestionRequest[]
+  controls?: RemoteSessionControls
   streamingText?: string
   streamingThinking?: string
 }
 
 export interface RemoteControlStateSnapshot {
   deviceName: string
+  deviceIcon: DeviceIconId
   os: string
   remoteControlOrigin: string | null
   incomingRequests: IncomingAuthRequest[]
