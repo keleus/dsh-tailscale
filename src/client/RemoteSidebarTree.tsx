@@ -26,16 +26,33 @@ import {
 
 const MAX_VISIBLE_SESSIONS = 5
 
+function UnassignedFolderIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width="15"
+      height="15"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeDasharray="2 1.6"
+      aria-hidden="true"
+    >
+      <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.3 1.4H12.5A1.5 1.5 0 0 1 14 5.9v5.6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
+    </svg>
+  )
+}
+
 function formatShortTime(ts: number): string {
   if (!ts || !Number.isFinite(ts)) return ''
   const diff = Math.max(0, Date.now() - ts)
   const mins = Math.floor(diff / 60_000)
   if (mins < 1) return '刚刚'
-  if (mins < 60) return `${mins}m`
+  if (mins < 60) return `${mins}分钟`
   const hours = Math.floor(mins / 60)
-  if (hours < 24) return `${hours}h`
+  if (hours < 24) return `${hours}小时`
   const days = Math.floor(hours / 24)
-  if (days < 30) return `${days}d`
+  if (days < 30) return `${days}天`
   const d = new Date(ts)
   return `${d.getMonth() + 1}/${d.getDate()}`
 }
@@ -103,6 +120,19 @@ export function RemoteSidebarTree({ wide }: RemoteSidebarTreeProps) {
       setHosts(null)
     }
 
+    const ensureOrder = (hosts: PortalHosts) => {
+      const { listArea, localHeaderHost, localScratchHost, remoteListHost } = hosts
+      if (listArea.firstElementChild !== localHeaderHost) {
+        listArea.prepend(localHeaderHost)
+      }
+      if (localHeaderHost.nextElementSibling !== localScratchHost) {
+        localHeaderHost.after(localScratchHost)
+      }
+      if (listArea.lastElementChild !== remoteListHost) {
+        listArea.append(remoteListHost)
+      }
+    }
+
     const ensureAttached = () => {
       const listArea = findSidebarListArea(anchorRef.current)
       if (!listArea) {
@@ -110,6 +140,7 @@ export function RemoteSidebarTree({ wide }: RemoteSidebarTreeProps) {
         return
       }
       if (attached && attached.listArea === listArea && listArea.contains(attached.localScratchHost)) {
+        ensureOrder(attached)
         return
       }
       if (attached) detach()
@@ -127,6 +158,7 @@ export function RemoteSidebarTree({ wide }: RemoteSidebarTreeProps) {
       listArea.append(remoteListHost)
 
       attached = { listArea, localHeaderHost, localScratchHost, remoteListHost }
+      ensureOrder(attached)
       setHosts(attached)
     }
 
@@ -320,10 +352,6 @@ export function RemoteSidebarTree({ wide }: RemoteSidebarTreeProps) {
               <IconEditOutlineRegular size={13} />
             </button>
           </Tooltip>
-          <span
-            className={isLocalActive ? 'dsh-ts-dev-dot dsh-ts-dev-dot-local' : 'dsh-ts-dev-dot dsh-ts-dev-dot-idle'}
-            title={isLocalActive ? '当前查看本机' : '本机'}
-          />
         </div>
       </div>
     </div>
@@ -335,12 +363,9 @@ export function RemoteSidebarTree({ wide }: RemoteSidebarTreeProps) {
         const isCollapsed = Boolean(collapsedDevices[device.id])
         const projects = device.tree?.projects ?? []
         const isBusy = busyDevice === device.id
-        const isDeviceActive = active?.deviceId === device.id
         const dotClass =
           device.status === 'connected'
-            ? isDeviceActive
-              ? 'dsh-ts-dev-dot dsh-ts-dev-dot-local'
-              : 'dsh-ts-dev-dot dsh-ts-dev-dot-ok'
+            ? 'dsh-ts-dev-dot dsh-ts-dev-dot-ok'
             : device.status === 'pending-approval' || device.reconnecting
               ? 'dsh-ts-dev-dot dsh-ts-dev-dot-warn'
               : 'dsh-ts-dev-dot dsh-ts-dev-dot-idle'
@@ -449,36 +474,61 @@ export function RemoteSidebarTree({ wide }: RemoteSidebarTreeProps) {
                     (s) => active?.deviceId === device.id && active?.sessionId === s.sessionId,
                   )
 
+                  const isUnassigned = Boolean(project.isUnassigned)
+                  const hasSessions = project.sessions.length > 0
+
                   return (
                     <div key={pKey} className="dsh-ts-sb-project">
-                      <div className="dsh-ts-sb-project-row" aria-expanded={!pCollapsed}>
+                      <div
+                        className={
+                          isUnassigned
+                            ? 'dsh-ts-sb-project-row dsh-ts-local-scratch-row'
+                            : 'dsh-ts-sb-project-row'
+                        }
+                        aria-expanded={hasSessions ? !pCollapsed : undefined}
+                      >
                         <button
                           type="button"
                           className="dsh-ts-sb-project-btn"
-                          onClick={() => setCollapsedProjects((prev) => ({ ...prev, [pKey]: !prev[pKey] }))}
+                          disabled={isUnassigned && !hasSessions && isBusy}
+                          onClick={() => {
+                            if (isUnassigned && !hasSessions) {
+                              void handleNewSession(device, project)
+                            } else {
+                              setCollapsedProjects((prev) => ({ ...prev, [pKey]: !prev[pKey] }))
+                            }
+                          }}
                         >
                           <span className="dsh-ts-sb-slot">
-                            <span
-                              className={`dsh-ts-sb-folder-glyph ${hasActiveChild ? 'dsh-ts-sb-folder-active' : ''}`}
-                            >
-                              {pCollapsed ? (
-                                <IconFolderCloseRegular size={16} />
-                              ) : (
-                                <IconFolderOpenRegular size={16} />
-                              )}
-                            </span>
-                            <span
-                              className={`dsh-ts-sb-project-chevron ${!pCollapsed ? 'dsh-ts-sb-project-chevron-open' : ''}`}
-                            >
-                              <IconTriangleRightFillRegular size={10} />
-                            </span>
+                            {isUnassigned && !hasSessions ? (
+                              <UnassignedFolderIcon />
+                            ) : (
+                              <>
+                                <span
+                                  className={`dsh-ts-sb-folder-glyph ${hasActiveChild ? 'dsh-ts-sb-folder-active' : ''}`}
+                                >
+                                  {isUnassigned ? (
+                                    <UnassignedFolderIcon />
+                                  ) : pCollapsed ? (
+                                    <IconFolderCloseRegular size={16} />
+                                  ) : (
+                                    <IconFolderOpenRegular size={16} />
+                                  )}
+                                </span>
+                                <span
+                                  className={`dsh-ts-sb-project-chevron ${!pCollapsed ? 'dsh-ts-sb-project-chevron-open' : ''}`}
+                                >
+                                  <IconTriangleRightFillRegular size={10} />
+                                </span>
+                              </>
+                            )}
                           </span>
                           <span className="dsh-ts-sb-project-name">{project.title}</span>
                         </button>
                         <Tooltip
                           label={
-                            project.isUnassigned
-                              ? '新建独立目录会话（将在专用隔离目录下自动创建子文件夹）'
+                            isUnassigned
+                              ? '新建无项目会话（独立子目录）'
                               : `在 ${project.title} 中新建会话`
                           }
                           side="top"
@@ -486,8 +536,14 @@ export function RemoteSidebarTree({ wide }: RemoteSidebarTreeProps) {
                         >
                           <button
                             type="button"
-                            className="dsh-ts-sb-icon-btn dsh-ts-sb-hover-only"
-                            aria-label={`在 ${project.title} 中新建会话`}
+                            className={
+                              isUnassigned
+                                ? 'dsh-ts-sb-icon-btn'
+                                : 'dsh-ts-sb-icon-btn dsh-ts-sb-hover-only'
+                            }
+                            aria-label={
+                              isUnassigned ? '新建无项目会话' : `在 ${project.title} 中新建会话`
+                            }
                             disabled={isBusy}
                             onClick={() => void handleNewSession(device, project)}
                           >
@@ -578,18 +634,7 @@ export function RemoteSidebarTree({ wide }: RemoteSidebarTreeProps) {
           onClick={() => void handleNewLocalScratchSession()}
         >
           <span className="dsh-ts-sb-slot">
-            <svg
-              viewBox="0 0 16 16"
-              width="15"
-              height="15"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.35"
-              strokeDasharray="2 1.6"
-              aria-hidden="true"
-            >
-              <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.3 1.4H12.5A1.5 1.5 0 0 1 14 5.9v5.6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
-            </svg>
+            <UnassignedFolderIcon />
           </span>
           <span className="dsh-ts-sb-project-name">无项目</span>
         </button>

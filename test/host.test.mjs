@@ -183,16 +183,63 @@ test('RemoteControlHost + RemoteControlClient enforce authorization, sync projec
       'sess-proj-1',
       [
         {
+          seq: 0,
+          type: 'request/context',
+          time: Date.parse('2026-12-15T10:00:00.500Z'),
+          data: { systemPrompt: 'huge-internal-context' },
+        },
+        {
           seq: 1,
-          type: 'user',
-          time: Date.parse('2026-12-15T10:00:01.000Z'),
-          data: { role: 'user', content: '帮我检查构建状态' },
+          type: 'user/message',
+          surfaceOp: 'replace',
+          time: Date.parse('2026-12-15T10:00:00.800Z'),
+          data: { id: 'cp-1', content: [{ type: 'text', text: 'compacted' }], source: { kind: 'compact-checkpoint' } },
         },
         {
           seq: 2,
-          type: 'assistant',
+          type: 'user/message',
+          surfaceOp: 'append',
+          time: Date.parse('2026-12-15T10:00:01.000Z'),
+          data: {
+            id: 'u-1',
+            content: [{ type: 'text', text: '帮我检查构建状态' }],
+            source: { kind: 'user' },
+          },
+        },
+        {
+          seq: 3,
+          type: 'assistant/message',
+          surfaceOp: 'append',
           time: Date.parse('2026-12-15T10:00:02.000Z'),
-          data: { role: 'assistant', content: '正在执行 pnpm run build' },
+          data: {
+            message: {
+              id: 'a-1',
+              content: [
+                { type: 'reasoning', text: '先运行构建命令检查' },
+                { type: 'text', text: '正在执行 pnpm run build' },
+                { type: 'tool-call', id: 'call-1', name: 'bash', arguments: '{"cmd":"pnpm run build"}' },
+              ],
+            },
+          },
+        },
+        {
+          seq: 4,
+          type: 'tool/call',
+          time: Date.parse('2026-12-15T10:00:02.200Z'),
+          data: { callId: 'call-1', name: 'bash', arguments: '{"cmd":"pnpm run build"}' },
+        },
+        {
+          seq: 5,
+          type: 'tool/result',
+          surfaceOp: 'append',
+          time: Date.parse('2026-12-15T10:00:03.000Z'),
+          data: {
+            message: {
+              content: [{ type: 'text', text: 'Build succeeded' }],
+              isError: false,
+              source: { callId: 'call-1' },
+            },
+          },
         },
       ],
     ],
@@ -231,8 +278,16 @@ test('RemoteControlHost + RemoteControlClient enforce authorization, sync projec
     async list() {
       return { items: [...sessions] }
     },
-    async events({ sessionId }) {
-      return { events: [...(eventsBySession.get(sessionId) ?? [])] }
+    async events(req) {
+      // Enforce real DSH SessionPageRequest contract: `{ address: { kind: 'session', sessionId } }`
+      assert.equal(req?.address?.kind, 'session', 'sessionController.events must receive address.kind === "session"')
+      const sessionId = req.address.sessionId
+      const raw = [...(eventsBySession.get(sessionId) ?? [])]
+      return {
+        cursor: raw.length > 0 ? raw[raw.length - 1].seq : -1,
+        hasMore: false,
+        records: raw.map((event) => ({ type: 'event', event })),
+      }
     },
     async state({ sessionId }) {
       return { sessionId, status: 'idle', running: false }
@@ -258,9 +313,10 @@ test('RemoteControlHost + RemoteControlClient enforce authorization, sync projec
       const list = eventsBySession.get(sessionId) ?? []
       list.push({
         seq: list.length + 1,
-        type: 'user',
+        type: 'user/message',
+        surfaceOp: 'append',
         time: Date.now(),
-        data: { role: 'user', content },
+        data: { id: `u-${list.length + 1}`, content, source: { kind: 'user' } },
       })
       eventsBySession.set(sessionId, list)
       return { ok: true }
@@ -326,7 +382,12 @@ test('RemoteControlHost + RemoteControlClient enforce authorization, sync projec
 
     // 4. Read remote session detail, send prompt, create new session, cancel
     const detail1 = await remoteClient.getRemoteSession(connectedDevice.id, 'sess-proj-1')
-    assert.equal(detail1.events.length, 2)
+    assert.deepEqual(
+      detail1.events.map((e) => e.type),
+      ['user/message', 'assistant/message', 'tool/call', 'tool/result'],
+    )
+    assert.equal(detail1.events[0].seq, 2)
+    assert.equal(detail1.events[3].seq, 5)
 
     await remoteClient.sendRemotePrompt(connectedDevice.id, 'sess-proj-1', '请运行单测')
     assert.equal(promptsReceived.length, 1)

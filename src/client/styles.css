@@ -434,24 +434,16 @@
 }
 
 /* ── Unified Left Sidebar Device Accordion (Inside Native [data-sidebar-list-area]) ── */
-[data-sidebar-list-area].dsh-ts-unified-list {
-  display: flex !important;
-  flex-direction: column;
-}
-
-[data-sidebar-list-area].dsh-ts-unified-list > [data-dsh-ts-local-header] {
-  order: -2;
-  flex: none;
-}
-
-[data-sidebar-list-area].dsh-ts-unified-list > [data-dsh-ts-local-scratch] {
-  order: -1;
-  flex: none;
+/* Keep native display:block on [data-sidebar-list-area] so WorkspaceBrowser's .treeBody/.list
+   keep their full natural block height and NEVER shrink or overlap with remote devices below. */
+[data-sidebar-list-area].dsh-ts-unified-list > [data-dsh-ts-local-header],
+[data-sidebar-list-area].dsh-ts-unified-list > [data-dsh-ts-local-scratch],
+[data-sidebar-list-area].dsh-ts-unified-list > [data-dsh-ts-remote-list] {
+  display: block;
 }
 
 [data-sidebar-list-area].dsh-ts-unified-list > [data-dsh-ts-remote-list] {
-  order: 999;
-  flex: none;
+  padding-bottom: 16px;
 }
 
 /* Collapsing local device hides local scratch row & WorkspaceBrowser's direct children without mutating React DOM */

@@ -104,6 +104,60 @@ function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(ba, bb)
 }
 
+const UI_SESSION_EVENT_TYPES = new Set([
+  'user/message',
+  'assistant/message',
+  'tool/call',
+  'tool/result',
+  'approval/asked',
+  'approval/decided',
+  'turn/end',
+  'command/run',
+  'command/done',
+])
+
+const MAX_EVENT_STRING_CHARS = 16_000
+const MAX_SESSION_EVENTS_JSON_BYTES = 2 * 1024 * 1024
+
+function truncateEventValue(value: unknown, depth = 0): unknown {
+  if (typeof value === 'string') {
+    if (value.length <= MAX_EVENT_STRING_CHARS) return value
+    return `${value.slice(0, MAX_EVENT_STRING_CHARS)}\n…（已截断，共 ${value.length} 字符）`
+  }
+  if (!value || typeof value !== 'object') return value
+  if (depth >= 8) return '[nested]'
+  if (Array.isArray(value)) {
+    return value.slice(0, 200).map((item) => truncateEventValue(item, depth + 1))
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if ((k === 'dataUrl' || k === 'base64' || k === 'bytes') && typeof v === 'string' && v.length > 2048) {
+      out[k] = `[binary ${v.length} chars]`
+    } else {
+      out[k] = truncateEventValue(v, depth + 1)
+    }
+  }
+  return out
+}
+
+function shouldIncludeSessionEvent(ev: Record<string, unknown>): boolean {
+  const type = typeof ev.type === 'string' ? ev.type : ''
+  if (!type) return false
+  // Skip replacement surface events (e.g. compaction checkpoints)
+  if (typeof ev.surfaceOp === 'string' && ev.surfaceOp !== 'append') return false
+  if (type === 'user/message') {
+    const data = ev.data as Record<string, unknown> | undefined
+    const source = data?.source as Record<string, unknown> | undefined
+    if (source?.kind === 'compact-checkpoint') return false
+    return true
+  }
+  if (type === 'turn/end') {
+    const data = ev.data as Record<string, unknown> | undefined
+    return Boolean(data?.error || data?.failure)
+  }
+  return UI_SESSION_EVENT_TYPES.has(type) || type.includes('error')
+}
+
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload)
   if (Buffer.byteLength(body) > responseLimit)
@@ -969,15 +1023,14 @@ export class RemoteControlHost {
       }
     }
     unassigned.sort((a, b) => b.updatedAt - a.updatedAt)
-    if (unassigned.length > 0 || projects.length === 0) {
-      projects.unshift({
-        workspaceId: '__unassigned__',
-        title: '无项目',
-        path: this.scratchRootDir,
-        isUnassigned: true,
-        sessions: unassigned,
-      })
-    }
+    // Always expose "无项目" at the top of the device tree so local & remote devices match
+    projects.unshift({
+      workspaceId: '__unassigned__',
+      title: '无项目',
+      path: this.scratchRootDir,
+      isUnassigned: true,
+      sessions: unassigned,
+    })
 
     return {
       deviceName: this.getDeviceName(),
@@ -996,6 +1049,7 @@ export class RemoteControlHost {
     const sessionController = anyCtx.get?.('sessionController') as
       | {
           events?: (req: Record<string, unknown>, signal: AbortSignal) => Promise<Record<string, unknown>>
+          page?: (req: Record<string, unknown>, signal: AbortSignal) => Promise<Record<string, unknown>>
           state?: (req: Record<string, unknown>, signal: AbortSignal) => Promise<Record<string, unknown>>
           list?: (
             req: Record<string, never>,
@@ -1035,28 +1089,47 @@ export class RemoteControlHost {
       }
     }
 
-    if (sessionController?.events) {
+    const eventsFn = sessionController?.events ?? sessionController?.page
+    if (eventsFn) {
       try {
-        const page = await sessionController.events(
-          { sessionId, maxMessages: 200 },
-          AbortSignal.timeout(5000),
+        // Real DSH HistoryController.events requires `{ address: { kind: 'session', sessionId } }`
+        // and returns `{ cursor, hasMore, records: [{ type: 'event', event }] }`.
+        const page = await eventsFn.call(
+          sessionController,
+          { address: { kind: 'session', sessionId }, maxMessages: 200 },
+          AbortSignal.timeout(8000),
         )
-        const rawList = Array.isArray(page?.events)
-          ? page.events
-          : Array.isArray(page?.items)
-            ? page.items
-            : []
-        rawList.forEach((ev, idx) => {
-          const rec = (ev ?? {}) as Record<string, unknown>
+        const rawList = Array.isArray(page?.records)
+          ? page.records
+          : Array.isArray(page?.events)
+            ? page.events
+            : Array.isArray(page?.items)
+              ? page.items
+              : []
+        for (let idx = 0; idx < rawList.length; idx++) {
+          const entry = (rawList[idx] ?? {}) as Record<string, unknown>
+          const rec =
+            entry.type === 'event' && entry.event && typeof entry.event === 'object'
+              ? (entry.event as Record<string, unknown>)
+              : entry
+          if (!shouldIncludeSessionEvent(rec)) continue
           events.push({
             seq: typeof rec.seq === 'number' ? rec.seq : idx,
-            type: typeof rec.type === 'string' ? rec.type : 'unknown',
+            type: String(rec.type),
             time: typeof rec.time === 'number' ? rec.time : undefined,
-            data: rec.data ?? rec,
+            data: truncateEventValue(rec.data ?? rec),
           })
-        })
-      } catch {
-        // ignore
+        }
+        // Keep newest events within safe JSON payload budget so large historical sessions never hit 413
+        while (events.length > 1 && Buffer.byteLength(JSON.stringify(events)) > MAX_SESSION_EVENTS_JSON_BYTES) {
+          events.splice(0, Math.max(1, Math.floor(events.length / 4)))
+        }
+      } catch (err) {
+        this.ctx.logger?.warn?.(
+          'Failed to read session events for %s: %s',
+          sessionId,
+          err instanceof Error ? err.message : String(err),
+        )
       }
     }
 

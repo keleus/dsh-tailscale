@@ -88,10 +88,43 @@ function PermissionGlyph({ value, surface }: { value: string; surface: 'trigger'
   }
 }
 
+function parseJsonIfString(val: unknown): unknown {
+  if (typeof val !== 'string') return val
+  const trimmed = val.trim()
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return val
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return val
+  }
+}
+
+function extractPlainContentText(content: unknown): string | undefined {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return undefined
+  const parts: string[] = []
+  for (const part of content) {
+    if (typeof part === 'string') {
+      parts.push(part)
+      continue
+    }
+    if (!part || typeof part !== 'object') return undefined
+    const block = part as Record<string, unknown>
+    if (block.type === 'text' && typeof block.text === 'string') {
+      parts.push(block.text)
+    } else if (block.type === 'image') {
+      parts.push('[图片]')
+    } else {
+      return undefined
+    }
+  }
+  return parts.join('\n')
+}
+
 function extractMessageText(data: unknown): {
   text: string
   thinking?: string
-  toolCalls?: Array<{ name: string; input: unknown }>
+  toolCalls?: Array<{ id?: string; name: string; input: unknown }>
 } {
   if (typeof data === 'string') return { text: data }
   if (!data || typeof data !== 'object') return { text: '' }
@@ -103,7 +136,7 @@ function extractMessageText(data: unknown): {
   if (Array.isArray(content)) {
     const texts: string[] = []
     const thinkings: string[] = []
-    const toolCalls: Array<{ name: string; input: unknown }> = []
+    const toolCalls: Array<{ id?: string; name: string; input: unknown }> = []
     for (const part of content) {
       if (typeof part === 'string') {
         texts.push(part)
@@ -114,6 +147,11 @@ function extractMessageText(data: unknown): {
       const type = String(block.type ?? '')
       if (type === 'text' && typeof block.text === 'string') {
         texts.push(block.text)
+      } else if (type === 'image') {
+        texts.push('[图片]')
+      } else if (type === 'file' || type === 'attachment') {
+        const name = typeof block.name === 'string' ? block.name : '附件'
+        texts.push(`[${name}]`)
       } else if (
         (type === 'thinking' || type === 'reasoning') &&
         typeof (block.thinking ?? block.text) === 'string'
@@ -121,8 +159,9 @@ function extractMessageText(data: unknown): {
         thinkings.push(String(block.thinking ?? block.text))
       } else if (type === 'tool_use' || type === 'tool-call' || type === 'tool_call') {
         toolCalls.push({
+          id: block.id !== undefined ? String(block.id) : undefined,
           name: String(block.name ?? block.toolName ?? 'tool'),
-          input: block.input ?? block.arguments ?? {},
+          input: parseJsonIfString(block.input ?? block.arguments ?? {}),
         })
       }
     }
@@ -185,10 +224,20 @@ function CollapsibleToolRow({
   )
 }
 
-function SessionEventView({ item }: { item: RemoteSessionEventItem }) {
+function SessionEventView({
+  item,
+  callNameById,
+  toolCallEventIds,
+}: {
+  item: RemoteSessionEventItem
+  callNameById: Map<string, string>
+  toolCallEventIds: Set<string>
+}) {
   const data = (item.data ?? {}) as Record<string, unknown>
 
   if (item.type === 'user/message') {
+    const source = data.source as Record<string, unknown> | undefined
+    if (source?.kind === 'compact-checkpoint') return null
     const { text } = extractMessageText(data)
     if (!text) return null
     return (
@@ -200,7 +249,8 @@ function SessionEventView({ item }: { item: RemoteSessionEventItem }) {
 
   if (item.type === 'assistant/message') {
     const { text, thinking, toolCalls } = extractMessageText(data)
-    if (!text && !thinking && !toolCalls?.length) return null
+    const visibleToolCalls = toolCalls?.filter((tc) => !tc.id || !toolCallEventIds.has(tc.id))
+    if (!text && !thinking && !visibleToolCalls?.length) return null
     return (
       <div className="dsh-ts-chat-row dsh-ts-chat-assistant-row">
         {thinking && (
@@ -211,9 +261,9 @@ function SessionEventView({ item }: { item: RemoteSessionEventItem }) {
             <MarkdownText text={text} labels={MARKDOWN_LABELS} />
           </div>
         )}
-        {toolCalls?.map((tc, i) => (
+        {visibleToolCalls?.map((tc, i) => (
           <CollapsibleToolRow
-            key={i}
+            key={tc.id ?? i}
             title={`调用工具 · ${tc.name}`}
             icon={<StateDot state="done" size={8} />}
             payload={tc.input}
@@ -225,25 +275,35 @@ function SessionEventView({ item }: { item: RemoteSessionEventItem }) {
 
   if (item.type === 'tool/call') {
     const toolName = String(data.toolName ?? data.name ?? 'tool')
-    const args = data.args ?? data.input ?? data.arguments ?? {}
+    const args = parseJsonIfString(data.args ?? data.input ?? data.arguments ?? {})
     return (
       <CollapsibleToolRow
         title={`调用工具 · ${toolName}`}
-        icon={<StateDot state="ongoing" size={10} />}
+        icon={<StateDot state="done" size={8} />}
         payload={args}
       />
     )
   }
 
   if (item.type === 'tool/result') {
-    const toolName = String(data.toolName ?? data.name ?? 'tool')
-    const isErr = Boolean(data.isError ?? data.error)
-    const content = data.content ?? data.result ?? data.output ?? data
+    const msg = data.message as Record<string, unknown> | undefined
+    const source = msg?.source as Record<string, unknown> | undefined
+    const callId = source?.callId !== undefined ? String(source.callId) : data.callId !== undefined ? String(data.callId) : undefined
+    const toolName =
+      (callId ? callNameById.get(callId) : undefined) ??
+      (typeof data.toolName === 'string' && data.toolName
+        ? data.toolName
+        : typeof data.name === 'string' && data.name
+          ? data.name
+          : 'tool')
+    const isErr = Boolean(msg?.isError ?? data.isError ?? data.error)
+    const rawContent = msg?.content ?? data.content ?? data.result ?? data.output ?? data
+    const plainText = extractPlainContentText(rawContent)
     return (
       <CollapsibleToolRow
         title={`${isErr ? '工具错误' : '工具结果'} · ${toolName}`}
         icon={<StateDot state={isErr ? 'error' : 'done'} size={8} />}
-        payload={content}
+        {...(plainText !== undefined ? { textBody: plainText } : { payload: rawContent })}
         isError={isErr}
       />
     )
@@ -259,6 +319,12 @@ function SessionEventView({ item }: { item: RemoteSessionEventItem }) {
           : `授权结果（${toolName}）：${outcome ?? '已处理'}`}
       </div>
     )
+  }
+
+  if (item.type === 'turn/end') {
+    const err = data.error ?? data.failure
+    if (!err) return null
+    return <div className="dsh-ts-error">{formatJsonPreview(err)}</div>
   }
 
   if (item.type.includes('error')) {
@@ -397,6 +463,7 @@ function ConnectedSession({
   active: ActiveRemoteSelection
 }) {
   const [detail, setDetail] = useState<RemoteSessionDetail | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [promptText, setPromptText] = useState('')
   const [sending, setSending] = useState(false)
   const [busyControl, setBusyControl] = useState(false)
@@ -430,14 +497,18 @@ function ConnectedSession({
       const next = await tailscaleApi.getRemoteSession(active.deviceId, active.sessionId)
       if (!live.current) return
       setDetail(next)
+      setLoadError(null)
     } catch (err) {
       if (!live.current) return
-      showToast(err instanceof Error ? err.message : String(err))
+      const msg = err instanceof Error ? err.message : String(err)
+      setLoadError(msg)
+      showToast(msg)
     }
   }, [active, showToast])
 
   useEffect(() => {
     setDetail(null)
+    setLoadError(null)
     void loadSession()
   }, [loadSession])
 
@@ -659,6 +730,37 @@ function ConnectedSession({
     return entries
   }, [modelOptions])
 
+  const { callNameById, toolCallEventIds } = useMemo(() => {
+    const names = new Map<string, string>()
+    const callIds = new Set<string>()
+    for (const ev of detail?.events ?? []) {
+      const data = (ev.data ?? {}) as Record<string, unknown>
+      if (ev.type === 'tool/call') {
+        const id = data.callId !== undefined ? String(data.callId) : undefined
+        const name = typeof data.name === 'string' ? data.name : typeof data.toolName === 'string' ? data.toolName : ''
+        if (id) {
+          callIds.add(id)
+          if (name) names.set(id, name)
+        }
+      } else if (ev.type === 'assistant/message') {
+        const msg = data.message as Record<string, unknown> | undefined
+        const content = data.content ?? msg?.content
+        if (Array.isArray(content)) {
+          for (const part of content) {
+            if (!part || typeof part !== 'object') continue
+            const block = part as Record<string, unknown>
+            if (block.type === 'tool-call' || block.type === 'tool_use' || block.type === 'tool_call') {
+              const id = block.id !== undefined ? String(block.id) : undefined
+              const name = typeof block.name === 'string' ? block.name : ''
+              if (id && name && !names.has(id)) names.set(id, name)
+            }
+          }
+        }
+      }
+    }
+    return { callNameById: names, toolCallEventIds: callIds }
+  }, [detail?.events])
+
   const isRunning = Boolean(detail?.running)
   const isEmpty = promptText.trim() === ''
   const primaryStops = isRunning && isEmpty
@@ -703,11 +805,22 @@ function ConnectedSession({
         {!isHero && (
           <div className="dsh-ts-chat-column">
             {!detail ? (
-              <div className="dsh-ts-conv-loading">
-                <StateDot state="ongoing" />
-              </div>
+              loadError ? (
+                <div className="dsh-ts-error">加载远端会话失败：{loadError}</div>
+              ) : (
+                <div className="dsh-ts-conv-loading">
+                  <StateDot state="ongoing" />
+                </div>
+              )
             ) : (
-              detail.events.map((item) => <SessionEventView key={`${item.seq}-${item.type}`} item={item} />)
+              detail.events.map((item) => (
+                <SessionEventView
+                  key={`${item.seq}-${item.type}`}
+                  item={item}
+                  callNameById={callNameById}
+                  toolCallEventIds={toolCallEventIds}
+                />
+              ))
             )}
           </div>
         )}
