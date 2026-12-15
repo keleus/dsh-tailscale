@@ -51,7 +51,7 @@ dsh plugin install dsh-tailscale
 前往 [GitHub Releases](https://github.com/keleus/dsh-tailscale/releases) 下载最新版本的 `dsh-tailscale-*.tgz`，在 DSH 插件管理中选择本地压缩包安装，或执行：
 
 ```bash
-dsh plugin install ./dsh-tailscale-0.1.0.tgz
+dsh plugin install ./dsh-tailscale-<version>.tgz
 ```
 
 ### 方式三：本地源码构建安装

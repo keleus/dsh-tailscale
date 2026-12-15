@@ -1,6 +1,6 @@
 {
   "name": "dsh-tailscale",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "应用内 Tailscale P2P 远程连接插件：无全局虚拟网卡与 DNS 改动，支持自动 HTTPS 与局域网直连配对码",
   "icon": "./icon.svg",
   "type": "module",
