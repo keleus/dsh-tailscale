@@ -223,17 +223,15 @@ func (n *EmbeddedNode) Login(ctx context.Context, params LoginParams) (NodeStatu
 		return n.Status(ctx), err
 	}
 
-	// Trigger interactive login if no AuthKey was supplied and we are not yet Running.
-	if strings.TrimSpace(params.AuthKey) == "" && lc != nil {
-		st, stErr := lc.StatusWithoutPeers(ctx)
-		if stErr == nil && st != nil && st.BackendState != "Running" {
-			if err := lc.StartLoginInteractive(ctx); err != nil {
-				n.writer.Log("warn", fmt.Sprintf("StartLoginInteractive: %v", err))
-			}
-		}
+	interactive := true
+	if params.Interactive != nil {
+		interactive = *params.Interactive
 	}
+	triggeredInteractive := false
 
-	// Wait briefly until we either get a BrowseToURL (for browser OAuth login) or reach Running.
+	// Wait briefly until we reach Running, receive a BrowseToURL, or settle on NeedsLogin.
+	// IMPORTANT: Never call StartLoginInteractive while BackendState is still "Starting" or
+	// "NoState", otherwise an already-authenticated node on disk gets forced into a fresh login.
 	deadline := time.NewTimer(12 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(200 * time.Millisecond)
@@ -244,6 +242,18 @@ func (n *EmbeddedNode) Login(ctx context.Context, params LoginParams) (NodeStatu
 		if status.BackendState == "Running" || status.AuthURL != "" {
 			n.emitState()
 			return status, nil
+		}
+		if status.BackendState == "NeedsLogin" {
+			if !interactive {
+				n.emitState()
+				return status, nil
+			}
+			if !triggeredInteractive && strings.TrimSpace(params.AuthKey) == "" && lc != nil {
+				triggeredInteractive = true
+				if err := lc.StartLoginInteractive(ctx); err != nil {
+					n.writer.Log("warn", fmt.Sprintf("StartLoginInteractive: %v", err))
+				}
+			}
 		}
 		select {
 		case <-ctx.Done():

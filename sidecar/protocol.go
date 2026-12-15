@@ -32,11 +32,12 @@ type LogEvent struct {
 }
 
 type LoginParams struct {
-	Hostname   string `json:"hostname,omitempty"`
-	AuthKey    string `json:"authKey,omitempty"`
-	ControlURL string `json:"controlUrl,omitempty"`
-	StateDir   string `json:"stateDir,omitempty"`
-	Ephemeral  bool   `json:"ephemeral,omitempty"`
+	Hostname    string `json:"hostname,omitempty"`
+	AuthKey     string `json:"authKey,omitempty"`
+	ControlURL  string `json:"controlUrl,omitempty"`
+	StateDir    string `json:"stateDir,omitempty"`
+	Ephemeral   bool   `json:"ephemeral,omitempty"`
+	Interactive *bool  `json:"interactive,omitempty"`
 }
 
 type ExposeParams struct {

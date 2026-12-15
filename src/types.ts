@@ -88,6 +88,8 @@ export interface LoginParams {
   controlUrl?: string
   stateDir?: string
   ephemeral?: boolean
+  /** When false, silently resumes an existing tsnet state without triggering interactive OAuth login. */
+  interactive?: boolean
 }
 
 export interface ExposeParams {

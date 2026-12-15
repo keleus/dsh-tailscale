@@ -4,7 +4,7 @@
  * or system DNS modifications.
  */
 import { spawn } from 'node:child_process'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir, hostname as osHostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
@@ -54,12 +54,34 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+interface PersistedActiveTunnel {
+  targetUrl: string
+  localPort?: number
+  insecureSkipVerify?: boolean
+  pairingCode?: string
+}
+
 interface PersistedPreferences {
   hostname?: string
   controlUrl?: string
   autoExpose?: boolean
   preferHttps?: boolean
   serverPairingCode?: string
+  /** Whether the user has logged into embedded tsnet (auto-resume across plugin reloads). */
+  tsnetEnabled?: boolean
+  /** Whether Server Expose was turned on (auto-restore once tsnet reaches Running). */
+  exposeActive?: boolean
+  /** Active client P2P tunnels to restore once tsnet reaches Running. */
+  activeTunnels?: PersistedActiveTunnel[]
+}
+
+async function hasSavedTsnetState(tsnetStateDir: string): Promise<boolean> {
+  try {
+    await access(join(tsnetStateDir, 'tailscaled.state'))
+    return true
+  } catch {
+    return false
+  }
 }
 
 function defaultNodeHostname(): string {
@@ -114,6 +136,7 @@ export class TailscaleService extends Service {
 
   private prefs: PersistedPreferences = {}
   private autoExposedOnce = false
+  private restoredTsnetConnectionsOnce = false
 
   constructor(ctx: Context, config?: Partial<TailscalePluginConfig>) {
     super(ctx, 'tailscale')
@@ -144,9 +167,10 @@ export class TailscaleService extends Service {
     })
 
     this.sidecar.on('state', (status: NodeStatus) => {
+      if (status.backendState !== 'Running') return
+
       if (
-        status.backendState === 'Running' &&
-        this.effectiveAutoExpose() &&
+        (this.effectiveAutoExpose() || this.prefs.exposeActive === true) &&
         !status.expose.active &&
         !this.autoExposedOnce
       ) {
@@ -163,6 +187,11 @@ export class TailscaleService extends Service {
               this.autoExposedOnce = false
             })
         }
+      }
+
+      if (!this.restoredTsnetConnectionsOnce) {
+        this.restoredTsnetConnectionsOnce = true
+        void this.restoreTsnetConnections(status)
       }
     })
   }
@@ -186,10 +215,71 @@ export class TailscaleService extends Service {
       }
     }, 'dsh-tailscale: routes and sidecar lifecycle')
 
-    if (this.pluginConfig.autoStart && this.sidecar.isBinaryAvailable()) {
-      void this.login({}).catch((err) => {
-        this.owner.logger?.warn?.('dsh-tailscale autoStart failed:', err)
-      })
+    // Immediately restore previously authorized LAN / direct remote-control devices
+    void this.remoteClient.reconnectSavedDevices('direct')
+
+    // Auto-resume embedded tsnet node if explicitly enabled, previously logged in, or state exists on disk
+    if (this.sidecar.isBinaryAvailable() && this.prefs.tsnetEnabled !== false) {
+      const shouldResume =
+        this.pluginConfig.autoStart ||
+        this.prefs.tsnetEnabled === true ||
+        (await hasSavedTsnetState(this.tsnetStateDir))
+      if (shouldResume) {
+        void this.resumeTsnetSilently().catch((err) => {
+          this.owner.logger?.warn?.('dsh-tailscale auto-resume failed:', err)
+        })
+      }
+    }
+  }
+
+  private async resumeTsnetSilently(): Promise<void> {
+    await this.sidecar.login({
+      hostname: this.effectiveHostname(),
+      controlUrl: this.effectiveControlUrl() || undefined,
+      stateDir: this.tsnetStateDir,
+      interactive: false,
+    })
+  }
+
+  private async restoreTsnetConnections(status: NodeStatus): Promise<void> {
+    const existingTargets = new Set(status.tunnels.map((t) => t.targetUrl))
+    const savedTunnels = Array.isArray(this.prefs.activeTunnels) ? this.prefs.activeTunnels : []
+    for (const tun of savedTunnels) {
+      if (!tun?.targetUrl || existingTargets.has(tun.targetUrl)) continue
+      try {
+        await this.sidecar.connect({
+          targetUrl: tun.targetUrl,
+          localPort: tun.localPort,
+          insecureSkipVerify: tun.insecureSkipVerify,
+          pairingCode: tun.pairingCode,
+        })
+        existingTargets.add(tun.targetUrl)
+      } catch (err) {
+        this.owner.logger?.warn?.('dsh-tailscale tunnel restore failed:', err)
+      }
+    }
+
+    // Reconnect previously authorized tsnet remote-control devices
+    await this.remoteClient.reconnectSavedDevices('tsnet')
+  }
+
+  private async rememberActiveTunnel(tun: PersistedActiveTunnel): Promise<void> {
+    const current = Array.isArray(this.prefs.activeTunnels) ? this.prefs.activeTunnels : []
+    const next = current.filter((item) => item.targetUrl !== tun.targetUrl)
+    next.push({
+      targetUrl: tun.targetUrl,
+      ...(tun.localPort ? { localPort: tun.localPort } : {}),
+      ...(tun.insecureSkipVerify ? { insecureSkipVerify: true } : {}),
+      ...(tun.pairingCode ? { pairingCode: tun.pairingCode } : {}),
+    })
+    await this.savePreferences({ activeTunnels: next })
+  }
+
+  private async forgetActiveTunnel(targetUrl: string): Promise<void> {
+    const current = Array.isArray(this.prefs.activeTunnels) ? this.prefs.activeTunnels : []
+    const next = current.filter((item) => item.targetUrl !== targetUrl)
+    if (next.length !== current.length) {
+      await this.savePreferences({ activeTunnels: next })
     }
   }
 
@@ -342,7 +432,7 @@ export class TailscaleService extends Service {
   async login(params: LoginParams): Promise<TailscaleApiSnapshot> {
     const hostname = params.hostname?.trim() || this.effectiveHostname()
     const controlUrl = params.controlUrl !== undefined ? params.controlUrl.trim() : this.effectiveControlUrl()
-    await this.savePreferences({ hostname, controlUrl })
+    await this.savePreferences({ hostname, controlUrl, tsnetEnabled: true })
 
     await this.sidecar.login({
       hostname,
@@ -350,12 +440,19 @@ export class TailscaleService extends Service {
       authKey: params.authKey,
       stateDir: this.tsnetStateDir,
       ephemeral: params.ephemeral,
+      interactive: params.interactive,
     })
     return this.getSnapshot()
   }
 
   async logout(): Promise<TailscaleApiSnapshot> {
     this.autoExposedOnce = false
+    this.restoredTsnetConnectionsOnce = false
+    await this.savePreferences({
+      tsnetEnabled: false,
+      exposeActive: false,
+      activeTunnels: [],
+    })
     await this.sidecar.logout()
     return this.getSnapshot()
   }
@@ -376,7 +473,7 @@ export class TailscaleService extends Service {
       options?.pairingCode !== undefined
         ? options.pairingCode.trim()
         : this.effectiveServerPairingCode()
-    await this.savePreferences({ preferHttps, serverPairingCode: pairingCode })
+    await this.savePreferences({ preferHttps, serverPairingCode: pairingCode, exposeActive: true })
     await this.sidecar.expose({
       targetUrl,
       preferHttps,
@@ -387,6 +484,7 @@ export class TailscaleService extends Service {
 
   async unexpose(): Promise<TailscaleApiSnapshot> {
     this.autoExposedOnce = false
+    await this.savePreferences({ exposeActive: false })
     await this.sidecar.unexpose()
     return this.getSnapshot()
   }
@@ -443,6 +541,12 @@ export class TailscaleService extends Service {
         insecureSkipVerify: updated.insecureSkipVerify,
         pairingCode: updated.pairingCode || undefined,
       })
+      await this.rememberActiveTunnel({
+        targetUrl: tunnel.targetUrl,
+        localPort: updated.localPort,
+        insecureSkipVerify: updated.insecureSkipVerify,
+        pairingCode: updated.pairingCode || undefined,
+      })
       const launchUrl = buildLaunchUrl(tunnel.localUrl, updated.pairingCode)
       const snapshot = await this.getSnapshot()
       return { connection: updated, launchUrl, tunnel, snapshot }
@@ -456,12 +560,23 @@ export class TailscaleService extends Service {
 
   async connect(params: ConnectParams): Promise<{ tunnel: TunnelStatus; snapshot: TailscaleApiSnapshot }> {
     const tunnel = await this.sidecar.connect(params)
+    await this.rememberActiveTunnel({
+      targetUrl: tunnel.targetUrl,
+      localPort: params.localPort,
+      insecureSkipVerify: params.insecureSkipVerify,
+      pairingCode: params.pairingCode,
+    })
     const snapshot = await this.getSnapshot()
     return { tunnel, snapshot }
   }
 
   async disconnect(id: string): Promise<TailscaleApiSnapshot> {
+    const before = await this.sidecar.status().catch(() => null)
+    const matched = before?.tunnels.find((t) => t.id === id)
     await this.sidecar.disconnect({ id })
+    if (matched?.targetUrl) {
+      await this.forgetActiveTunnel(matched.targetUrl)
+    }
     return this.getSnapshot()
   }
 

@@ -455,6 +455,29 @@ test('RemoteControlHost + RemoteControlClient enforce authorization, sync projec
     const outcome = await approvalOutcomePromise
     assert.equal(outcome, 'allowed-once')
 
+    // 5b. Simulate plugin toggle / restart: brand-new RemoteControlClient reloads persisted
+    // grantToken and auto-reconnects without requiring re-authorization!
+    const restartedClient = new RemoteControlClient({
+      filePath: join(clientDir, 'remote-devices.json'),
+      sidecar: {
+        connect: async () => {
+          throw new Error('not used in direct mode test')
+        },
+        disconnect: async () => {},
+      },
+      getNodeHostname: () => 'dsh-macbook',
+    })
+    try {
+      await restartedClient.load()
+      await restartedClient.reconnectSavedDevices('direct')
+      const restored = restartedClient.listDevices().find((d) => d.id === connectedDevice.id)
+      assert.equal(restored?.status, 'connected')
+      assert.equal(restored?.hasGrant, true)
+      assert.equal(restored?.tree?.projects.length, 2)
+    } finally {
+      restartedClient.dispose()
+    }
+
     // 6. Revoking grant on host immediately rejects controller requests
     const grantId = remoteHost.getAuthorizedControllers()[0].id
     assert.equal(await remoteHost.revokeGrant(grantId), true)

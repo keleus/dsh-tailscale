@@ -20,6 +20,8 @@ interface PersistedRemoteDevice {
   targetUrl: string
   pairingCode?: string
   grantToken?: string
+  /** Automatically reconnect on plugin startup / tsnet ready (default true when granted). */
+  autoReconnect?: boolean
 }
 
 interface RuntimeRemoteDevice extends PersistedRemoteDevice {
@@ -116,6 +118,7 @@ export class RemoteControlClient {
       targetUrl: d.targetUrl,
       ...(d.pairingCode ? { pairingCode: d.pairingCode } : {}),
       ...(d.grantToken ? { grantToken: d.grantToken } : {}),
+      ...(d.autoReconnect !== undefined ? { autoReconnect: d.autoReconnect } : {}),
     }))
     const payload: RemoteDevicesFile = {
       version: 1,
@@ -272,6 +275,7 @@ export class RemoteControlClient {
       device.mode = mode
     }
 
+    device.autoReconnect = true
     device.lastError = undefined
     this.stopPoll(device.id)
 
@@ -383,6 +387,7 @@ export class RemoteControlClient {
         if (res.ok && res.data) {
           if (res.data.status === 'approved' && res.data.grantToken) {
             device.grantToken = res.data.grantToken
+            device.autoReconnect = true
             device.status = 'connected'
             device.requestId = undefined
             device.verificationCode = undefined
@@ -558,8 +563,36 @@ export class RemoteControlClient {
       device.localBaseUrl = undefined
     }
     device.status = 'disconnected'
+    device.autoReconnect = false
     device.requestId = undefined
     device.verificationCode = undefined
+    await this.persist()
+  }
+
+  /**
+   * Automatically reconnects persisted authorized devices of the given transport mode
+   * (`direct` on plugin startup, `tsnet` once the embedded Tailscale node reaches `Running`).
+   */
+  async reconnectSavedDevices(mode: ConnectionMode): Promise<void> {
+    if (this.disposed) return
+    const candidates = [...this.devices.values()].filter(
+      (d) =>
+        d.mode === mode &&
+        Boolean(d.grantToken) &&
+        d.autoReconnect !== false &&
+        d.status !== 'connected' &&
+        d.status !== 'pending-approval',
+    )
+    await Promise.allSettled(
+      candidates.map(async (d) => {
+        if (this.disposed) return
+        try {
+          await this.refreshDeviceTree(d.id)
+        } catch (err) {
+          d.lastError = err instanceof Error ? err.message : String(err)
+        }
+      }),
+    )
   }
 
   async removeDevice(deviceId: string): Promise<boolean> {
