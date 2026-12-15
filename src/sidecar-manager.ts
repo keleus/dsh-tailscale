@@ -1,9 +1,17 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { existsSync } from 'node:fs'
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs'
 import { createInterface } from 'node:readline'
-import { dirname, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type {
   ExposeParams,
@@ -156,6 +164,58 @@ export class SidecarManager extends EventEmitter {
     return this.startPromise
   }
 
+  /**
+   * Ensures the sidecar binary has execute permissions before spawning.
+   * pnpm v11's content-addressable store extracts non-`package.json#bin` files with mode 0644;
+   * if the file is not hardlinked (`nlink === 1`), we chmod it in place; if hardlinked into a
+   * shared store or on a read-only filesystem, we stage an executable copy under `<stateRoot>/bin`.
+   */
+  private resolveExecutableBinaryPath(): string {
+    if (process.platform === 'win32') return this.binaryPath
+    const srcStat = statSync(this.binaryPath)
+    if ((srcStat.mode & 0o111) !== 0) return this.binaryPath
+
+    if (srcStat.nlink === 1) {
+      try {
+        chmodSync(this.binaryPath, 0o755)
+        return this.binaryPath
+      } catch {
+        // Fall back to private executable cache below (e.g. read-only node_modules)
+      }
+    }
+
+    const cacheDir = join(dirname(this.stateDir), 'bin')
+    const cachedPath = join(cacheDir, basename(this.binaryPath))
+    try {
+      const dstStat = statSync(cachedPath)
+      if (
+        dstStat.size === srcStat.size &&
+        dstStat.mtimeMs >= srcStat.mtimeMs &&
+        (dstStat.mode & 0o111) !== 0
+      ) {
+        return cachedPath
+      }
+    } catch {
+      // Cache miss
+    }
+
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+    const tmpPath = `${cachedPath}.${randomUUID()}.tmp`
+    try {
+      copyFileSync(this.binaryPath, tmpPath)
+      chmodSync(tmpPath, 0o755)
+      renameSync(tmpPath, cachedPath)
+    } catch (err) {
+      try {
+        unlinkSync(tmpPath)
+      } catch {
+        // ignore cleanup error
+      }
+      throw err
+    }
+    return cachedPath
+  }
+
   private spawnProcess(): Promise<void> {
     if (!this.isBinaryAvailable()) {
       return Promise.reject(
@@ -165,11 +225,18 @@ export class SidecarManager extends EventEmitter {
       )
     }
 
+    let execPath: string
+    try {
+      execPath = this.resolveExecutableBinaryPath()
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+    }
+
     return new Promise<void>((resolveReady, rejectReady) => {
       let settled = false
       const args = ['--hostname', this.defaultHostname, '--state-dir', this.stateDir]
 
-      const child = spawn(this.binaryPath, args, {
+      const child = spawn(execPath, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       })

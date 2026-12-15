@@ -43,7 +43,8 @@ dsh-tailscale
 或使用 DSH 命令行安装：
 
 ```bash
-dsh plugin install dsh-tailscale
+dsh plugin --profile desktop install dsh-tailscale
+# 如使用 Web 版则替换为 --profile web
 ```
 
 ### 方式二：通过 GitHub Release 离线包安装
@@ -51,7 +52,7 @@ dsh plugin install dsh-tailscale
 前往 [GitHub Releases](https://github.com/keleus/dsh-tailscale/releases) 下载最新版本的 `dsh-tailscale-*.tgz`，在 DSH 插件管理中选择本地压缩包安装，或执行：
 
 ```bash
-dsh plugin install ./dsh-tailscale-<version>.tgz
+dsh plugin --profile desktop install ./dsh-tailscale-<version>.tgz
 ```
 
 ### 方式三：本地源码构建安装

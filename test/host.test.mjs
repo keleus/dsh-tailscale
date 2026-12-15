@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import vm from 'node:vm'
@@ -1022,4 +1022,28 @@ test('8-digit pairing code accepts hyphen/space formatting and rejects codes sho
   assert.equal(req.status, 'pending-approval')
   await host.decideIncomingRequest(req.requestId, true)
   await waitFor(() => client.listDevices()[0]?.status === 'connected')
+})
+
+test('SidecarManager auto-recovers execute permission when pnpm extracts binary as 0644', async (t) => {
+  if (process.platform === 'win32') return
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-tailscale-chmod-'))
+  const binaryCopy = join(dir, 'dsh-tailscale-sidecar-test')
+  const stateDir = join(dir, 'tsnet-state')
+  await copyFile(resolveDefaultBinaryPath(), binaryCopy)
+  await chmod(binaryCopy, 0o644)
+
+  const manager = new SidecarManager({
+    binaryPath: binaryCopy,
+    hostname: 'dsh-chmod-test',
+    stateDir,
+  })
+  t.after(async () => {
+    await manager.dispose()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  await manager.ensureStarted()
+  assert.equal(manager.isProcessRunning(), true)
+  const st = await manager.status()
+  assert.equal(st.backendState, 'Stopped')
 })
