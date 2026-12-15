@@ -1,0 +1,520 @@
+/**
+ * Host half of `dsh-tailscale`: Cordis service that manages an embedded Tailscale `tsnet`
+ * userspace node (Go sidecar), providing bidirectional P2P remote access with zero OS virtual NIC
+ * or system DNS modifications.
+ */
+import { spawn } from 'node:child_process'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { homedir, hostname as osHostname } from 'node:os'
+import { join, resolve } from 'node:path'
+import { Service, type Context } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
+import type {} from '@deepseek-ai/dsh-client-connection'
+import type {} from '@deepseek-ai/dsh-host-webserver'
+import { registerTailscaleRoutes } from './api-routes.js'
+import {
+  ConnectionsStore,
+  buildLaunchUrl,
+  probeDirectConnection,
+} from './connections-store.js'
+import { RemoteControlClient } from './remote-control-client.js'
+import { RemoteControlHost } from './remote-control-host.js'
+import { SidecarManager } from './sidecar-manager.js'
+import type {
+  ConnectParams,
+  ConnectedRemoteDevice,
+  ConnectionMode,
+  ConnectionTestResult,
+  IncomingAuthRequest,
+  LoginParams,
+  NodeStatus,
+  OpenConnectionResult,
+  PingResult,
+  RemoteControlStateSnapshot,
+  RemoteSessionDetail,
+  SaveConnectionInput,
+  SavedConnection,
+  TailscaleApiSnapshot,
+  TailscalePluginConfig,
+  TunnelStatus,
+} from './types.js'
+
+export type * from './types.js'
+export { SidecarManager, resolveDefaultBinaryPath } from './sidecar-manager.js'
+export { ConnectionsStore, buildLaunchUrl, normalizeTargetUrl, probeDirectConnection } from './connections-store.js'
+export { RemoteControlHost } from './remote-control-host.js'
+export { RemoteControlClient } from './remote-control-client.js'
+
+export const TAILSCALE_DNS_SETTINGS_URL = 'https://login.tailscale.com/admin/dns'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Embedded Tailscale (tsnet) bidirectional P2P connectivity service. */
+    tailscale: TailscaleService
+  }
+}
+
+interface PersistedPreferences {
+  hostname?: string
+  controlUrl?: string
+  autoExpose?: boolean
+  preferHttps?: boolean
+  serverPairingCode?: string
+}
+
+function defaultNodeHostname(): string {
+  const raw = osHostname().split('.')[0] ?? 'node'
+  const clean = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  return `dsh-${clean || 'node'}`.slice(0, 63)
+}
+
+function defaultBaseDir(ctx: Context, explicit?: string): string {
+  if (explicit && explicit.trim().length > 0) {
+    return resolve(explicit)
+  }
+  const dshHome = process.env.DSH_HOME
+  if (dshHome && dshHome.trim().length > 0) {
+    return resolve(dshHome, 'tailscale')
+  }
+  // Check optional DSH homePaths service if present
+  const maybeHome = (ctx as unknown as { get?: (name: string) => unknown }).get?.('homePaths') as
+    | { resolve?: (...parts: string[]) => string }
+    | undefined
+  if (maybeHome?.resolve) {
+    return maybeHome.resolve('tailscale')
+  }
+  return join(homedir(), '.dsh', 'tailscale')
+}
+
+export class TailscaleService extends Service {
+  static inject = ['connection']
+
+  static Config: z<Partial<TailscalePluginConfig>, TailscalePluginConfig> = z.object({
+    hostname: z.string(),
+    stateDir: z.string(),
+    controlUrl: z.string(),
+    autoStart: z.boolean().default(false),
+    autoExpose: z.boolean().default(false),
+    preferHttps: z.boolean().default(true),
+    binaryPath: z.string(),
+  })
+
+  private readonly owner: Context
+  private readonly pluginConfig: TailscalePluginConfig
+  private readonly baseDir: string
+  private readonly tsnetStateDir: string
+  private readonly prefsPath: string
+  private readonly connectionsStore: ConnectionsStore
+  private readonly sidecar: SidecarManager
+  readonly remoteHost: RemoteControlHost
+  readonly remoteClient: RemoteControlClient
+
+  private prefs: PersistedPreferences = {}
+  private autoExposedOnce = false
+
+  constructor(ctx: Context, config?: Partial<TailscalePluginConfig>) {
+    super(ctx, 'tailscale')
+    this.owner = ctx
+    this.pluginConfig = TailscaleService.Config(config ?? {})
+    this.baseDir = defaultBaseDir(ctx, this.pluginConfig.stateDir)
+    this.tsnetStateDir = join(this.baseDir, 'tsnet-state')
+    this.prefsPath = join(this.baseDir, 'settings.json')
+    this.connectionsStore = new ConnectionsStore(join(this.baseDir, 'connections.json'))
+
+    this.sidecar = new SidecarManager({
+      binaryPath: this.pluginConfig.binaryPath,
+      hostname: this.effectiveHostname(),
+      stateDir: this.tsnetStateDir,
+    })
+
+    this.remoteHost = new RemoteControlHost({
+      ctx,
+      grantsFile: join(this.baseDir, 'remote-grants.json'),
+      getLocalWebOrigin: () => this.getLocalDshOrigin(),
+      getNodeHostname: () => this.effectiveHostname(),
+    })
+
+    this.remoteClient = new RemoteControlClient({
+      filePath: join(this.baseDir, 'remote-devices.json'),
+      sidecar: this.sidecar,
+      getNodeHostname: () => this.effectiveHostname(),
+    })
+
+    this.sidecar.on('state', (status: NodeStatus) => {
+      if (
+        status.backendState === 'Running' &&
+        this.effectiveAutoExpose() &&
+        !status.expose.active &&
+        !this.autoExposedOnce
+      ) {
+        const origin = this.getExposeTargetOrigin()
+        if (origin) {
+          this.autoExposedOnce = true
+          void this.sidecar
+            .expose({
+              targetUrl: origin,
+              preferHttps: this.effectivePreferHttps(),
+              pairingCode: this.effectiveServerPairingCode() || undefined,
+            })
+            .catch(() => {
+              this.autoExposedOnce = false
+            })
+        }
+      }
+    })
+  }
+
+  async [Service.init](): Promise<void> {
+    await Promise.all([
+      this.loadPreferences(),
+      this.connectionsStore.load(),
+      this.remoteHost.start(),
+      this.remoteClient.load(),
+    ])
+    const ctx = this.owner
+
+    ctx.effect(() => {
+      const disposeRoutes = registerTailscaleRoutes(ctx, this)
+      return async () => {
+        disposeRoutes()
+        this.remoteClient.dispose()
+        await this.remoteHost.dispose()
+        await this.sidecar.dispose()
+      }
+    }, 'dsh-tailscale: routes and sidecar lifecycle')
+
+    if (this.pluginConfig.autoStart && this.sidecar.isBinaryAvailable()) {
+      void this.login({}).catch((err) => {
+        this.owner.logger?.warn?.('dsh-tailscale autoStart failed:', err)
+      })
+    }
+  }
+
+  private async loadPreferences(): Promise<void> {
+    try {
+      const raw = await readFile(this.prefsPath, 'utf8')
+      const parsed = JSON.parse(raw) as PersistedPreferences
+      if (parsed && typeof parsed === 'object') {
+        this.prefs = parsed
+      }
+    } catch {
+      this.prefs = {}
+    }
+  }
+
+  private async savePreferences(patch: Partial<PersistedPreferences>): Promise<void> {
+    this.prefs = { ...this.prefs, ...patch }
+    await mkdir(this.baseDir, { recursive: true, mode: 0o700 })
+    await writeFile(this.prefsPath, JSON.stringify(this.prefs, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+  }
+
+  effectiveHostname(): string {
+    return (
+      this.prefs.hostname?.trim() ||
+      this.pluginConfig.hostname?.trim() ||
+      defaultNodeHostname()
+    )
+  }
+
+  effectiveControlUrl(): string {
+    return this.prefs.controlUrl?.trim() || this.pluginConfig.controlUrl?.trim() || ''
+  }
+
+  effectiveAutoExpose(): boolean {
+    return this.prefs.autoExpose ?? this.pluginConfig.autoExpose
+  }
+
+  effectivePreferHttps(): boolean {
+    return this.prefs.preferHttps ?? this.pluginConfig.preferHttps
+  }
+
+  effectiveServerPairingCode(): string {
+    return this.prefs.serverPairingCode?.trim() || ''
+  }
+
+  /** Reads the local DSH WebServer origin (e.g. `http://127.0.0.1:3080`) when mounted. */
+  getLocalDshOrigin(): string | null {
+    const webServer = this.owner.get('webServer')
+    if (!webServer) return null
+    try {
+      return webServer.getOrigin()
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Returns the loopback origin that tsnet Expose should reverse-proxy to.
+   * Always prefers `remoteHost.getOrigin()` because it serves `/tailscale-rc/*` AND
+   * transparently proxies all other routes to `ctx.webServer` when Web mode is active,
+   * enabling Remote Control in BOTH DSH Desktop and DSH Web!
+   */
+  getExposeTargetOrigin(): string | null {
+    return this.remoteHost.getOrigin() ?? this.getLocalDshOrigin()
+  }
+
+  async getSnapshot(): Promise<TailscaleApiSnapshot> {
+    const status = await this.sidecar.status()
+    return {
+      status,
+      localDshOrigin: this.getLocalDshOrigin(),
+      remoteControlOrigin: this.remoteHost.getOrigin(),
+      binaryAvailable: this.sidecar.isBinaryAvailable(),
+      binaryPath: this.sidecar.getBinaryPath(),
+      httpsSetupUrl: TAILSCALE_DNS_SETTINGS_URL,
+      savedConnections: this.connectionsStore.list(),
+      config: {
+        hostname: this.effectiveHostname(),
+        controlUrl: this.effectiveControlUrl(),
+        autoStart: this.pluginConfig.autoStart,
+        autoExpose: this.effectiveAutoExpose(),
+        preferHttps: this.effectivePreferHttps(),
+        serverPairingCode: this.effectiveServerPairingCode(),
+      },
+      recentLogs: this.sidecar.getRecentLogs(),
+    }
+  }
+
+  getRemoteControlState(): RemoteControlStateSnapshot {
+    return {
+      deviceName: this.remoteHost.getDeviceName(),
+      os: this.remoteHost.getOsName(),
+      remoteControlOrigin: this.remoteHost.getOrigin(),
+      incomingRequests: this.remoteHost.getIncomingRequests(),
+      authorizedControllers: this.remoteHost.getAuthorizedControllers(),
+      remoteDevices: this.remoteClient.listDevices(),
+    }
+  }
+
+  async decideIncomingAuth(requestId: string, approve: boolean): Promise<{
+    request: IncomingAuthRequest
+    state: RemoteControlStateSnapshot
+  }> {
+    const request = await this.remoteHost.decideIncomingRequest(requestId, approve)
+    return { request, state: this.getRemoteControlState() }
+  }
+
+  async revokeAuthorizedController(grantId: string): Promise<RemoteControlStateSnapshot> {
+    const ok = await this.remoteHost.revokeGrant(grantId)
+    if (!ok) throw new Error(`Grant ${grantId} not found`)
+    return this.getRemoteControlState()
+  }
+
+  async connectRemoteDevice(params: {
+    id?: string
+    name?: string
+    mode: ConnectionMode
+    targetUrl: string
+    pairingCode?: string
+  }): Promise<{ device: ConnectedRemoteDevice; state: RemoteControlStateSnapshot }> {
+    const device = await this.remoteClient.connectDevice(params)
+    return { device, state: this.getRemoteControlState() }
+  }
+
+  async refreshRemoteDevice(deviceId: string): Promise<{
+    device: ConnectedRemoteDevice
+    state: RemoteControlStateSnapshot
+  }> {
+    const device = await this.remoteClient.refreshDeviceTree(deviceId)
+    return { device, state: this.getRemoteControlState() }
+  }
+
+  async disconnectRemoteDevice(deviceId: string): Promise<RemoteControlStateSnapshot> {
+    await this.remoteClient.disconnectDevice(deviceId)
+    return this.getRemoteControlState()
+  }
+
+  async removeRemoteDevice(deviceId: string): Promise<RemoteControlStateSnapshot> {
+    await this.remoteClient.removeDevice(deviceId)
+    return this.getRemoteControlState()
+  }
+
+  async getRemoteSessionDetail(deviceId: string, sessionId: string): Promise<RemoteSessionDetail> {
+    return this.remoteClient.getRemoteSession(deviceId, sessionId)
+  }
+
+  async login(params: LoginParams): Promise<TailscaleApiSnapshot> {
+    const hostname = params.hostname?.trim() || this.effectiveHostname()
+    const controlUrl = params.controlUrl !== undefined ? params.controlUrl.trim() : this.effectiveControlUrl()
+    await this.savePreferences({ hostname, controlUrl })
+
+    await this.sidecar.login({
+      hostname,
+      controlUrl: controlUrl || undefined,
+      authKey: params.authKey,
+      stateDir: this.tsnetStateDir,
+      ephemeral: params.ephemeral,
+    })
+    return this.getSnapshot()
+  }
+
+  async logout(): Promise<TailscaleApiSnapshot> {
+    this.autoExposedOnce = false
+    await this.sidecar.logout()
+    return this.getSnapshot()
+  }
+
+  async expose(options?: {
+    targetUrl?: string
+    preferHttps?: boolean
+    pairingCode?: string
+  }): Promise<TailscaleApiSnapshot> {
+    const targetUrl = options?.targetUrl?.trim() || this.getExposeTargetOrigin()
+    if (!targetUrl) {
+      throw new Error(
+        'Cannot determine local DSH or Remote Control loopback URL. Provide targetUrl explicitly.',
+      )
+    }
+    const preferHttps = options?.preferHttps ?? this.effectivePreferHttps()
+    const pairingCode =
+      options?.pairingCode !== undefined
+        ? options.pairingCode.trim()
+        : this.effectiveServerPairingCode()
+    await this.savePreferences({ preferHttps, serverPairingCode: pairingCode })
+    await this.sidecar.expose({
+      targetUrl,
+      preferHttps,
+      pairingCode: pairingCode || undefined,
+    })
+    return this.getSnapshot()
+  }
+
+  async unexpose(): Promise<TailscaleApiSnapshot> {
+    this.autoExposedOnce = false
+    await this.sidecar.unexpose()
+    return this.getSnapshot()
+  }
+
+  async saveConnection(input: SaveConnectionInput): Promise<{
+    connection: SavedConnection
+    snapshot: TailscaleApiSnapshot
+  }> {
+    const connection = await this.connectionsStore.save(input)
+    const snapshot = await this.getSnapshot()
+    return { connection, snapshot }
+  }
+
+  async deleteConnection(id: string): Promise<TailscaleApiSnapshot> {
+    const removed = await this.connectionsStore.remove(id)
+    if (!removed) {
+      throw new Error(`Saved connection ${JSON.stringify(id)} not found`)
+    }
+    return this.getSnapshot()
+  }
+
+  async testConnection(params: {
+    id?: string
+    targetUrl?: string
+    pairingCode?: string
+  }): Promise<ConnectionTestResult> {
+    let targetUrl = params.targetUrl?.trim()
+    let pairingCode = params.pairingCode?.trim()
+    if (params.id) {
+      const saved = this.connectionsStore.get(params.id)
+      if (!saved) {
+        throw new Error(`Saved connection ${JSON.stringify(params.id)} not found`)
+      }
+      targetUrl = targetUrl || saved.targetUrl
+      pairingCode = pairingCode ?? saved.pairingCode
+    }
+    if (!targetUrl) {
+      throw new Error('targetUrl is required')
+    }
+    return probeDirectConnection(targetUrl, pairingCode)
+  }
+
+  async openSavedConnection(id: string): Promise<OpenConnectionResult> {
+    const saved = this.connectionsStore.get(id)
+    if (!saved) {
+      throw new Error(`Saved connection ${JSON.stringify(id)} not found`)
+    }
+    const updated = (await this.connectionsStore.touchLastUsed(id)) ?? saved
+
+    if (updated.mode === 'tsnet') {
+      const tunnel = await this.sidecar.connect({
+        targetUrl: updated.targetUrl,
+        localPort: updated.localPort,
+        insecureSkipVerify: updated.insecureSkipVerify,
+        pairingCode: updated.pairingCode || undefined,
+      })
+      const launchUrl = buildLaunchUrl(tunnel.localUrl, updated.pairingCode)
+      const snapshot = await this.getSnapshot()
+      return { connection: updated, launchUrl, tunnel, snapshot }
+    }
+
+    // Direct LAN / existing-P2P mode: no embedded tsnet tunnel needed
+    const launchUrl = buildLaunchUrl(updated.targetUrl, updated.pairingCode)
+    const snapshot = await this.getSnapshot()
+    return { connection: updated, launchUrl, snapshot }
+  }
+
+  async connect(params: ConnectParams): Promise<{ tunnel: TunnelStatus; snapshot: TailscaleApiSnapshot }> {
+    const tunnel = await this.sidecar.connect(params)
+    const snapshot = await this.getSnapshot()
+    return { tunnel, snapshot }
+  }
+
+  async disconnect(id: string): Promise<TailscaleApiSnapshot> {
+    await this.sidecar.disconnect({ id })
+    return this.getSnapshot()
+  }
+
+  async ping(target: string): Promise<PingResult> {
+    return this.sidecar.ping(target)
+  }
+
+  /**
+   * Opens an http(s) URL in the host operating system's default web browser.
+   * Uses `spawn` with `shell: false` to prevent command injection and ensure links
+   * open reliably even inside DSH Desktop (Electron) where `window.open` is restricted.
+   */
+  async openExternalUrl(rawUrl: string): Promise<string> {
+    const trimmed = rawUrl.trim()
+    let parsed: URL
+    try {
+      parsed = new URL(trimmed)
+    } catch {
+      throw new Error(`Invalid URL: ${rawUrl}`)
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`Only http:// and https:// URLs can be opened (got ${parsed.protocol})`)
+    }
+
+    const href = parsed.toString()
+    let cmd: string
+    let args: string[]
+    if (process.platform === 'darwin') {
+      cmd = 'open'
+      args = [href]
+    } else if (process.platform === 'win32') {
+      cmd = 'rundll32'
+      args = ['url.dll,FileProtocolHandler', href]
+    } else {
+      cmd = 'xdg-open'
+      args = [href]
+    }
+
+    await new Promise<void>((resolveOpen, rejectOpen) => {
+      const child = spawn(cmd, args, {
+        detached: true,
+        stdio: 'ignore',
+        shell: false,
+      })
+      child.once('error', (err) => rejectOpen(new Error(`Failed to open browser (${cmd}): ${err.message}`)))
+      child.once('spawn', () => {
+        child.unref()
+        resolveOpen()
+      })
+    })
+
+    return href
+  }
+}
+
+export default TailscaleService

@@ -1,0 +1,101 @@
+{
+  "name": "dsh-tailscale",
+  "version": "0.1.0",
+  "description": "应用内 Tailscale P2P 远程连接插件：无全局虚拟网卡与 DNS 改动，支持自动 HTTPS 与局域网直连配对码",
+  "icon": "./icon.svg",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "types": "./lib/types/client/index.d.ts",
+      "default": "./lib/client.js"
+    },
+    "./types": {
+      "types": "./lib/types/types.d.ts"
+    },
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon.svg": "./icon.svg"
+  },
+  "files": [
+    "icon.svg",
+    "cordis.patch.yml",
+    "lib/",
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "meta": {
+        "title": {
+          "en": "Tailscale P2P",
+          "zh": "Tailscale P2P"
+        },
+        "description": {
+          "en": "In-app Tailscale P2P HTTPS remote access without a global VPN or OS DNS changes, plus LAN direct connections.",
+          "zh": "应用内 Tailscale P2P HTTPS 远程连接，无全局虚拟网卡与 DNS 改动，同时支持局域网直连配对。"
+        }
+      }
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-connection"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "build:sidecar": "node scripts/build-sidecar.mjs",
+    "build:ts": "node scripts/build.mjs",
+    "build": "pnpm run build:ts && pnpm run build:sidecar",
+    "pack:plugin": "pnpm run build && mkdir -p dist && pnpm pack --pack-destination dist",
+    "typecheck": "tsc --noEmit",
+    "test:node": "node --test test/*.test.mjs",
+    "test:go": "cd sidecar && go test -v ./...",
+    "test": "pnpm run test:go && pnpm run test:node"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.20.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-client-connection": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-locale": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-layout": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-plugin-manager": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-primitives": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-renderer": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-settings": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-sidebar": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-slots": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-home-paths": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.2",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "esbuild": "^0.25.0",
+    "react": "^19.1.0",
+    "typescript": "^5.8.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/keleus/dsh-tailscale.git"
+  },
+  "homepage": "https://github.com/keleus/dsh-tailscale#readme",
+  "bugs": {
+    "url": "https://github.com/keleus/dsh-tailscale/issues"
+  },
+  "license": "MIT"
+}

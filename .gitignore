@@ -1,0 +1,7 @@
+node_modules/
+lib/
+bin/
+dist/
+.DS_Store
+*.log
+tsnet-state/

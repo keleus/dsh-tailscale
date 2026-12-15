@@ -1,0 +1,10 @@
+# dsh-tailscale bundle patch: registers the bidirectional embedded Tailscale (tsnet) P2P plugin.
+# Installs both the Node.js host service (manages the Go tsnet sidecar + /api/tailscale/* routes)
+# and the browser Settings section (Settings -> Tailscale P2P).
+- insert:
+    - id: tailscale
+      name: dsh-tailscale
+      config:
+        autoStart: false
+        autoExpose: false
+        preferHttps: true
