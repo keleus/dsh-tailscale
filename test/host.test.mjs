@@ -493,6 +493,204 @@ test('RemoteControlHost + RemoteControlClient enforce authorization, sync projec
   }
 })
 
+test('Background exponential-backoff retry and active peer-online broadcast instantly reconnect offline paired devices', async () => {
+  const hostDir = await mkdtemp(join(tmpdir(), 'dsh-rc-bcast-host-'))
+  const ctrlDir = await mkdtemp(join(tmpdir(), 'dsh-rc-bcast-ctrl-'))
+
+  // Front controlled host behind a toggleable local proxy so we can simulate offline -> online on a fixed URL
+  let controlledOnline = true
+  let controlledOrigin = null
+  const gateway = createServer(async (req, res) => {
+    if (!controlledOnline || !controlledOrigin) {
+      res.writeHead(503, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: 'host offline' }))
+      return
+    }
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    const bodyBuf = chunks.length > 0 ? Buffer.concat(chunks) : undefined
+    const fwdHeaders = { ...req.headers }
+    delete fwdHeaders.host
+    const up = await fetch(`${controlledOrigin}${req.url}`, {
+      method: req.method,
+      headers: fwdHeaders,
+      ...(bodyBuf && req.method !== 'GET' && req.method !== 'HEAD' ? { body: bodyBuf } : {}),
+    })
+    res.writeHead(up.status, { 'content-type': up.headers.get('content-type') ?? 'application/json' })
+    res.end(Buffer.from(await up.arrayBuffer()))
+  })
+  await new Promise((r) => gateway.listen(0, '127.0.0.1', r))
+  const gatewayOrigin = `http://127.0.0.1:${gateway.address().port}`
+
+  const hostCtx = new Context()
+  const ctrlCtx = new Context()
+
+  const controlledHost = new RemoteControlHost({
+    ctx: hostCtx,
+    grantsFile: join(hostDir, 'remote-grants.json'),
+    getLocalWebOrigin: () => null,
+    getNodeHostname: () => 'dsh-mac-mini',
+  })
+
+  let controllerHost = null
+  let controllerClient = null
+
+  controllerClient = new RemoteControlClient({
+    filePath: join(ctrlDir, 'remote-devices.json'),
+    sidecar: {
+      connect: async () => {
+        throw new Error('not used in direct test')
+      },
+      disconnect: async () => {},
+    },
+    getNodeHostname: () => 'dsh-macbook',
+    getCallbackInfo: () => {
+      const origin = controllerHost?.getOrigin()
+      return origin ? { url: origin, mode: 'direct' } : null
+    },
+    // Long backoff so we prove active broadcast wakes it up immediately, not the timer
+    retryDelaysMs: [60_000],
+    healthCheckIntervalMs: 0,
+  })
+
+  controllerHost = new RemoteControlHost({
+    ctx: ctrlCtx,
+    grantsFile: join(ctrlDir, 'remote-grants.json'),
+    getLocalWebOrigin: () => null,
+    getNodeHostname: () => 'dsh-macbook',
+    onPeerOnlineBroadcast: (payload) => controllerClient.handlePeerOnlineBroadcast(payload),
+  })
+
+  try {
+    await controlledHost.start()
+    controlledOrigin = controlledHost.getOrigin()
+    await controllerHost.start()
+    await controllerClient.load()
+
+    // 1. Pair controller -> controlled host via fixed gateway URL
+    const pending = await controllerClient.connectDevice({
+      name: 'Mac mini',
+      mode: 'direct',
+      targetUrl: gatewayOrigin,
+    })
+    const incoming = controlledHost.getIncomingRequests()
+    assert.equal(incoming.length, 1)
+    await controlledHost.decideIncomingRequest(incoming[0].requestId, true)
+
+    // Wait for controller to become connected and verify controlled host recorded controller's callbackUrl
+    let connected = null
+    const pairDeadline = Date.now() + 8_000
+    while (Date.now() < pairDeadline) {
+      const dev = controllerClient.listDevices().find((d) => d.id === pending.id)
+      if (dev?.status === 'connected') {
+        connected = dev
+        break
+      }
+      await new Promise((r) => setTimeout(r, 120))
+    }
+    assert.ok(connected)
+    const grants = controlledHost.getAuthorizedControllers()
+    assert.equal(grants[0].callbackUrl, controllerHost.getOrigin())
+    assert.equal(grants[0].callbackMode, 'direct')
+
+    // 2. Spoofed peer/online broadcast with invalid grantProof must be rejected with 401
+    const spoofRes = await fetch(`${controllerHost.getOrigin()}/tailscale-rc/peer/online`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ grantProof: '0'.repeat(64) }),
+    })
+    assert.equal(spoofRes.status, 401)
+
+    // 3. Simulate controlled host offline, then controller restarts -> enters reconnecting state with 60s backoff
+    controlledOnline = false
+    controllerClient.dispose()
+    controllerClient = new RemoteControlClient({
+      filePath: join(ctrlDir, 'remote-devices.json'),
+      sidecar: {
+        connect: async () => {
+          throw new Error('not used')
+        },
+        disconnect: async () => {},
+      },
+      getNodeHostname: () => 'dsh-macbook',
+      getCallbackInfo: () => ({ url: controllerHost.getOrigin(), mode: 'direct' }),
+      retryDelaysMs: [60_000],
+      healthCheckIntervalMs: 0,
+    })
+    await controllerClient.load()
+    await controllerClient.reconnectSavedDevices('direct')
+
+    const offlineDev = controllerClient.listDevices().find((d) => d.id === pending.id)
+    assert.equal(offlineDev?.status, 'disconnected')
+    assert.equal(offlineDev?.reconnecting, true)
+
+    // 4. Controlled host comes back online and broadcasts -> controller instantly wakes up and reconnects!
+    controlledOnline = true
+    const bcast = await controlledHost.broadcastOnline(['direct'])
+    assert.equal(bcast.attempted, 1)
+    assert.equal(bcast.delivered, 1)
+
+    const wakeDeadline = Date.now() + 3_000
+    let reconnected = null
+    while (Date.now() < wakeDeadline) {
+      const dev = controllerClient.listDevices().find((d) => d.id === pending.id)
+      if (dev?.status === 'connected') {
+        reconnected = dev
+        break
+      }
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    assert.ok(reconnected, 'Expected active online broadcast to wake controller and reconnect immediately')
+    assert.equal(reconnected.reconnecting, undefined)
+
+    // 5. Also verify short exponential-backoff background retry succeeds without broadcast
+    controlledOnline = false
+    const backoffClient = new RemoteControlClient({
+      filePath: join(ctrlDir, 'remote-devices.json'),
+      sidecar: {
+        connect: async () => {
+          throw new Error('not used')
+        },
+        disconnect: async () => {},
+      },
+      getNodeHostname: () => 'dsh-macbook',
+      retryDelaysMs: [120, 200],
+      healthCheckIntervalMs: 0,
+    })
+    try {
+      await backoffClient.load()
+      await backoffClient.reconnectSavedDevices('direct')
+      assert.equal(backoffClient.listDevices()[0]?.reconnecting, true)
+
+      // Flip host online after 80ms -> background retry timer should reconnect automatically!
+      setTimeout(() => {
+        controlledOnline = true
+      }, 80)
+
+      const retryDeadline = Date.now() + 3_000
+      let retried = null
+      while (Date.now() < retryDeadline) {
+        const dev = backoffClient.listDevices()[0]
+        if (dev?.status === 'connected') {
+          retried = dev
+          break
+        }
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      assert.ok(retried, 'Expected background backoff timer to reconnect once remote host came online')
+    } finally {
+      backoffClient.dispose()
+    }
+  } finally {
+    controllerClient.dispose()
+    await controllerHost.dispose()
+    await controlledHost.dispose()
+    await new Promise((r) => gateway.close(r))
+    await rm(hostDir, { recursive: true, force: true })
+    await rm(ctrlDir, { recursive: true, force: true })
+  }
+})
+
 test('lib/client.js conforms to DSH window.__ModuleLoader__.load contract', async () => {
   const clientCode = await readFile(resolve('lib/client.js'), 'utf8')
   let loaded = null

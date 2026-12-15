@@ -209,6 +209,8 @@ export interface AuthorizedController {
   clientName: string
   clientHost: string
   clientOs: string
+  callbackUrl?: string
+  callbackMode?: ConnectionMode
   createdAt: string
   lastSeenAt: string
 }
@@ -262,6 +264,10 @@ export interface ConnectedRemoteDevice {
   verificationCode?: string
   requestId?: string
   hasGrant: boolean
+  /** True when this paired device is offline and automatically retrying in the background. */
+  reconnecting?: boolean
+  retryCount?: number
+  nextRetryAt?: string
   lastError?: string
   lastSyncedAt?: string
   tree?: RemoteDeviceTree

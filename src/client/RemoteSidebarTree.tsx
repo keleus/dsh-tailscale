@@ -155,9 +155,11 @@ export function RemoteSidebarTree({ wide }: RemoteSidebarTreeProps) {
             ? '已连接'
             : device.status === 'pending-approval'
               ? `待授权 ${device.verificationCode ?? ''}`
-              : device.status === 'rejected'
-                ? '已拒绝'
-                : '未连接'
+              : device.reconnecting
+                ? '重连中…'
+                : device.status === 'rejected'
+                  ? '已拒绝'
+                  : '未连接'
 
         return (
           <div key={device.id} className="dsh-ts-sb-device">
@@ -177,7 +179,7 @@ export function RemoteSidebarTree({ wide }: RemoteSidebarTreeProps) {
                   className={
                     device.status === 'connected'
                       ? 'dsh-ts-sb-status dsh-ts-sb-status-ok'
-                      : device.status === 'pending-approval'
+                      : device.status === 'pending-approval' || device.reconnecting
                         ? 'dsh-ts-sb-status dsh-ts-sb-status-warn'
                         : 'dsh-ts-sb-status'
                   }

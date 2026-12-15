@@ -1,4 +1,4 @@
-import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -7,6 +7,7 @@ import { dirname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {
   AuthorizedController,
+  ConnectionMode,
   ForwardedApprovalRequest,
   ForwardedQuestionItem,
   ForwardedQuestionRequest,
@@ -23,8 +24,27 @@ interface PersistedGrant extends AuthorizedController {
 }
 
 interface PendingAuthRecord extends IncomingAuthRequest {
+  callbackUrl?: string
+  callbackMode?: ConnectionMode
   issuedToken?: string
   tokenDelivered?: boolean
+}
+
+function computeOnlineGrantProof(grantToken: string): string {
+  return createHash('sha256').update(`dsh-rc-online:${grantToken}`).digest('hex')
+}
+
+function sanitizeCallbackUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  try {
+    const u = new URL(trimmed)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined
+    return u.origin
+  } catch {
+    return undefined
+  }
 }
 
 interface PendingApprovalEntry {
@@ -165,6 +185,13 @@ export class RemoteControlHost {
   private readonly grantsFile: string
   private readonly getLocalWebOrigin: () => string | null
   private readonly getNodeHostname: () => string
+  private readonly onPeerOnlineBroadcast?: (payload: {
+    grantProof?: string
+    deviceName?: string
+    hostname?: string
+    os?: string
+  }) => { matched: boolean; deviceId?: string }
+  private readonly postViaTsnet?: (targetOrigin: string, path: string, body: unknown) => Promise<void>
 
   private server: Server | null = null
   private listenedPort: number | null = null
@@ -179,11 +206,20 @@ export class RemoteControlHost {
     grantsFile: string
     getLocalWebOrigin: () => string | null
     getNodeHostname: () => string
+    onPeerOnlineBroadcast?: (payload: {
+      grantProof?: string
+      deviceName?: string
+      hostname?: string
+      os?: string
+    }) => { matched: boolean; deviceId?: string }
+    postViaTsnet?: (targetOrigin: string, path: string, body: unknown) => Promise<void>
   }) {
     this.ctx = options.ctx
     this.grantsFile = options.grantsFile
     this.getLocalWebOrigin = options.getLocalWebOrigin
     this.getNodeHostname = options.getNodeHostname
+    this.onPeerOnlineBroadcast = options.onPeerOnlineBroadcast
+    this.postViaTsnet = options.postViaTsnet
   }
 
   getOrigin(): string | null {
@@ -352,6 +388,8 @@ export class RemoteControlHost {
         clientName: rec.clientName,
         clientHost: rec.clientHost,
         clientOs: rec.clientOs,
+        ...(rec.callbackUrl ? { callbackUrl: rec.callbackUrl } : {}),
+        ...(rec.callbackMode ? { callbackMode: rec.callbackMode } : {}),
         createdAt: now,
         lastSeenAt: now,
         token,
@@ -372,6 +410,49 @@ export class RemoteControlHost {
     if (!this.grants.delete(grantId)) return false
     await this.persistGrants()
     return true
+  }
+
+  /**
+   * Actively notifies previously authorized controllers that this controlled device is now online,
+   * allowing them to reconnect immediately without waiting for their next backoff timer.
+   * Uses a SHA-256 grant proof (`dsh-rc-online:<token>`) so the raw Bearer token is never transmitted.
+   */
+  async broadcastOnline(modes?: ConnectionMode[]): Promise<{ attempted: number; delivered: number }> {
+    const modeFilter = modes && modes.length > 0 ? new Set(modes) : null
+    const targets = [...this.grants.values()].filter((g) => {
+      if (!g.callbackUrl) return false
+      const mode: ConnectionMode = g.callbackMode === 'tsnet' ? 'tsnet' : 'direct'
+      return !modeFilter || modeFilter.has(mode)
+    })
+    if (targets.length === 0) return { attempted: 0, delivered: 0 }
+
+    let delivered = 0
+    await Promise.allSettled(
+      targets.map(async (grant) => {
+        const payload = {
+          grantProof: computeOnlineGrantProof(grant.token),
+          deviceName: this.getDeviceName(),
+          hostname: this.getNodeHostname(),
+          os: this.getOsName(),
+        }
+        const mode: ConnectionMode = grant.callbackMode === 'tsnet' ? 'tsnet' : 'direct'
+        if (mode === 'tsnet') {
+          if (!this.postViaTsnet) return
+          await this.postViaTsnet(grant.callbackUrl!, '/tailscale-rc/peer/online', payload)
+          delivered++
+          return
+        }
+        const endpoint = new URL('/tailscale-rc/peer/online', grant.callbackUrl!).toString()
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(4_000),
+        })
+        if (res.ok) delivered++
+      }),
+    )
+    return { attempted: targets.length, delivered }
   }
 
   private authenticateBearer(req: IncomingMessage): PersistedGrant | null {
@@ -581,11 +662,16 @@ export class RemoteControlHost {
           clientName?: string
           clientHost?: string
           clientOs?: string
+          callbackUrl?: string
+          callbackMode?: string
         }>(req)
         const clientId = String(body.clientId ?? '').trim() || `client-${randomUUID().slice(0, 8)}`
         const clientName = String(body.clientName ?? '').trim() || 'Remote DSH'
         const clientHost = String(body.clientHost ?? '').trim() || 'unknown'
         const clientOs = String(body.clientOs ?? '').trim() || 'unknown'
+        const callbackUrl = sanitizeCallbackUrl(body.callbackUrl)
+        const callbackMode: ConnectionMode | undefined =
+          callbackUrl ? (body.callbackMode === 'tsnet' ? 'tsnet' : 'direct') : undefined
 
         this.pruneExpiredAuth()
         const now = Date.now()
@@ -596,6 +682,7 @@ export class RemoteControlHost {
           clientName,
           clientHost,
           clientOs,
+          ...(callbackUrl ? { callbackUrl, callbackMode } : {}),
           verificationCode: generateVerificationCode(),
           status: 'pending',
           createdAt: new Date(now).toISOString(),
@@ -646,6 +733,23 @@ export class RemoteControlHost {
         return
       }
 
+      // 2b. Peer Online Wake-up Broadcast (authenticated via SHA-256 grantProof, not raw Bearer)
+      if (req.method === 'POST' && pathname === '/tailscale-rc/peer/online') {
+        const body = await readBodyJson<{
+          grantProof?: string
+          deviceName?: string
+          hostname?: string
+          os?: string
+        }>(req)
+        const result = this.onPeerOnlineBroadcast?.(body) ?? { matched: false }
+        if (!result.matched) {
+          sendJson(res, 401, { ok: false, error: 'unknown grant proof' })
+          return
+        }
+        sendJson(res, 200, { ok: true, data: result })
+        return
+      }
+
       // 3. All remaining endpoints require an approved Bearer grant token!
       const grant = this.authenticateBearer(req)
       if (!grant) {
@@ -654,6 +758,18 @@ export class RemoteControlHost {
           error: 'unauthorized: remote control requires explicit approval from this device',
         })
         return
+      }
+
+      // Refresh controller callback URL if supplied in request headers
+      const headerCbUrl = sanitizeCallbackUrl(req.headers['x-dsh-callback-url'])
+      if (headerCbUrl) {
+        const headerCbMode: ConnectionMode =
+          req.headers['x-dsh-callback-mode'] === 'tsnet' ? 'tsnet' : 'direct'
+        if (grant.callbackUrl !== headerCbUrl || grant.callbackMode !== headerCbMode) {
+          grant.callbackUrl = headerCbUrl
+          grant.callbackMode = headerCbMode
+          void this.persistGrants().catch(() => undefined)
+        }
       }
 
       // 4. GET /tailscale-rc/tree

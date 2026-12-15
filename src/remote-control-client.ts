@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { hostname as osHostname, platform as osPlatform } from 'node:os'
 import { dirname } from 'node:path'
@@ -30,9 +30,30 @@ interface RuntimeRemoteDevice extends PersistedRemoteDevice {
   status: ConnectedRemoteDevice['status']
   verificationCode?: string
   requestId?: string
+  reconnecting?: boolean
+  retryCount?: number
+  nextRetryAt?: string
   lastError?: string
   lastSyncedAt?: string
   tree?: RemoteDeviceTree
+}
+
+const DEFAULT_RETRY_DELAYS_MS = [5_000, 10_000, 20_000, 30_000, 60_000]
+const DEFAULT_HEALTH_CHECK_INTERVAL_MS = 20_000
+
+export function computeOnlineGrantProof(grantToken: string): string {
+  return createHash('sha256').update(`dsh-rc-online:${grantToken}`).digest('hex')
+}
+
+function safeHexEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a, 'utf8')
+  const bb = Buffer.from(b, 'utf8')
+  if (ba.length !== bb.length) return false
+  return timingSafeEqual(ba, bb)
+}
+
+function normalizeHostHint(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\.$/, '')
 }
 
 interface RemoteDevicesFile {
@@ -68,20 +89,38 @@ export class RemoteControlClient {
   private readonly filePath: string
   private readonly sidecar: SidecarManager
   private readonly getNodeHostname: () => string
+  private readonly isTsnetRunning: () => boolean
+  private readonly getCallbackInfo: (mode: ConnectionMode) => { url: string; mode: ConnectionMode } | null
+  private readonly retryDelaysMs: number[]
+  private readonly healthCheckIntervalMs: number
 
   private clientId: string = `dsh-client-${randomUUID().slice(0, 8)}`
   private readonly devices = new Map<string, RuntimeRemoteDevice>()
   private readonly pollTimers = new Map<string, NodeJS.Timeout>()
+  private readonly reconnectTimers = new Map<string, NodeJS.Timeout>()
+  private readonly inFlightReconnects = new Set<string>()
+  private healthTimer: NodeJS.Timeout | null = null
   private disposed = false
 
   constructor(options: {
     filePath: string
     sidecar: SidecarManager
     getNodeHostname: () => string
+    isTsnetRunning?: () => boolean
+    getCallbackInfo?: (mode: ConnectionMode) => { url: string; mode: ConnectionMode } | null
+    retryDelaysMs?: number[]
+    healthCheckIntervalMs?: number
   }) {
     this.filePath = options.filePath
     this.sidecar = options.sidecar
     this.getNodeHostname = options.getNodeHostname
+    this.isTsnetRunning = options.isTsnetRunning ?? (() => true)
+    this.getCallbackInfo = options.getCallbackInfo ?? (() => null)
+    this.retryDelaysMs =
+      options.retryDelaysMs && options.retryDelaysMs.length > 0
+        ? options.retryDelaysMs
+        : DEFAULT_RETRY_DELAYS_MS
+    this.healthCheckIntervalMs = options.healthCheckIntervalMs ?? DEFAULT_HEALTH_CHECK_INTERVAL_MS
   }
 
   async load(): Promise<void> {
@@ -145,6 +184,9 @@ export class RemoteControlClient {
       ...(d.verificationCode ? { verificationCode: d.verificationCode } : {}),
       ...(d.requestId ? { requestId: d.requestId } : {}),
       hasGrant: Boolean(d.grantToken),
+      ...(d.reconnecting ? { reconnecting: true } : {}),
+      ...(d.retryCount ? { retryCount: d.retryCount } : {}),
+      ...(d.nextRetryAt ? { nextRetryAt: d.nextRetryAt } : {}),
       ...(d.lastError ? { lastError: d.lastError } : {}),
       ...(d.lastSyncedAt ? { lastSyncedAt: d.lastSyncedAt } : {}),
       ...(d.tree ? { tree: d.tree } : {}),
@@ -160,6 +202,46 @@ export class RemoteControlClient {
     if (t) {
       clearTimeout(t)
       this.pollTimers.delete(deviceId)
+    }
+  }
+
+  private stopReconnect(deviceId: string): void {
+    const t = this.reconnectTimers.get(deviceId)
+    if (t) {
+      clearTimeout(t)
+      this.reconnectTimers.delete(deviceId)
+    }
+  }
+
+  private ensureHealthMonitor(): void {
+    if (this.disposed || this.healthTimer || this.healthCheckIntervalMs <= 0) return
+    this.healthTimer = setInterval(() => {
+      if (this.disposed) return
+      for (const d of this.devices.values()) {
+        if (d.status !== 'connected' || !d.grantToken || d.autoReconnect === false) continue
+        if (this.inFlightReconnects.has(d.id)) continue
+        void this.probeConnectedDevice(d.id)
+      }
+    }, this.healthCheckIntervalMs)
+    this.healthTimer.unref?.()
+  }
+
+  private async probeConnectedDevice(deviceId: string): Promise<void> {
+    const device = this.devices.get(deviceId)
+    if (!device || device.status !== 'connected' || !device.grantToken || this.disposed) return
+    this.inFlightReconnects.add(deviceId)
+    try {
+      await this.refreshDeviceTree(deviceId, 8_000)
+    } catch {
+      const cur = this.devices.get(deviceId)
+      if (!cur || this.disposed) return
+      if (cur.grantToken && cur.autoReconnect !== false) {
+        cur.status = 'disconnected'
+        cur.lastError = '对方离线，后台自动重连中…'
+        this.scheduleReconnect(deviceId, false)
+      }
+    } finally {
+      this.inFlightReconnects.delete(deviceId)
     }
   }
 
@@ -202,6 +284,11 @@ export class RemoteControlClient {
     }
     if (init.requireAuth !== false && device.grantToken) {
       headers.authorization = `Bearer ${device.grantToken}`
+    }
+    const cb = this.getCallbackInfo(device.mode)
+    if (cb?.url) {
+      headers['X-DSH-Callback-Url'] = cb.url
+      headers['X-DSH-Callback-Mode'] = cb.mode
     }
 
     const res = await fetch(url, {
@@ -277,7 +364,11 @@ export class RemoteControlClient {
 
     device.autoReconnect = true
     device.lastError = undefined
+    device.retryCount = 0
+    device.nextRetryAt = undefined
+    device.reconnecting = false
     this.stopPoll(device.id)
+    this.stopReconnect(device.id)
 
     // 1. If we already have a stored grantToken, try fetching tree immediately!
     if (device.grantToken) {
@@ -288,11 +379,15 @@ export class RemoteControlClient {
         })
         if (treeRes.ok && treeRes.data) {
           device.status = 'connected'
+          device.reconnecting = false
+          device.retryCount = 0
+          device.nextRetryAt = undefined
           device.tree = treeRes.data
           device.name = treeRes.data.deviceName || device.name
           device.hostname = treeRes.data.hostname || device.hostname
           device.os = treeRes.data.os || device.os
           device.lastSyncedAt = new Date().toISOString()
+          this.ensureHealthMonitor()
           await this.persist()
           return this.toPublic(device)
         }
@@ -303,14 +398,18 @@ export class RemoteControlClient {
           throw new Error(treeRes.error || `Failed to reach remote device (HTTP ${treeRes.status})`)
         }
       } catch (err) {
-        device.status = 'error'
+        device.status = 'disconnected'
         device.lastError = err instanceof Error ? err.message : String(err)
         await this.persist()
+        if (device.grantToken) {
+          this.scheduleReconnect(device.id, false)
+        }
         throw err
       }
     }
 
     // 2. Request explicit remote control authorization from the target device
+    const callback = this.getCallbackInfo(device.mode)
     try {
       const authRes = await this.fetchRemote<{
         requestId: string
@@ -327,6 +426,7 @@ export class RemoteControlClient {
           clientName: localClientName(),
           clientHost: this.getNodeHostname(),
           clientOs: localOsName(),
+          ...(callback?.url ? { callbackUrl: callback.url, callbackMode: callback.mode } : {}),
         },
       })
 
@@ -389,12 +489,16 @@ export class RemoteControlClient {
             device.grantToken = res.data.grantToken
             device.autoReconnect = true
             device.status = 'connected'
+            device.reconnecting = false
+            device.retryCount = 0
+            device.nextRetryAt = undefined
             device.requestId = undefined
             device.verificationCode = undefined
             device.lastError = undefined
             if (res.data.deviceName) device.name = res.data.deviceName
             if (res.data.hostname) device.hostname = res.data.hostname
             if (res.data.os) device.os = res.data.os
+            this.ensureHealthMonitor()
             await this.persist()
             await this.refreshDeviceTree(deviceId).catch(() => undefined)
             return
@@ -435,15 +539,20 @@ export class RemoteControlClient {
     return device
   }
 
-  async refreshDeviceTree(deviceId: string): Promise<ConnectedRemoteDevice> {
+  async refreshDeviceTree(deviceId: string, timeoutMs = 12_000): Promise<ConnectedRemoteDevice> {
     const device = this.requireConnectedDevice(deviceId)
     const res = await this.fetchRemote<RemoteDeviceTree>(device, '/tailscale-rc/tree', {
       method: 'GET',
       requireAuth: true,
+      timeoutMs,
     })
     if (res.status === 401) {
+      this.stopReconnect(deviceId)
       device.grantToken = undefined
       device.status = 'disconnected'
+      device.reconnecting = false
+      device.retryCount = 0
+      device.nextRetryAt = undefined
       device.lastError = 'Remote authorization was revoked; reconnect to request approval again'
       await this.persist()
       throw new Error(device.lastError)
@@ -452,13 +561,18 @@ export class RemoteControlClient {
       device.lastError = res.error || 'Failed to refresh remote device tree'
       throw new Error(device.lastError)
     }
+    this.stopReconnect(deviceId)
     device.status = 'connected'
+    device.reconnecting = false
+    device.retryCount = 0
+    device.nextRetryAt = undefined
     device.tree = res.data
     device.name = res.data.deviceName || device.name
     device.hostname = res.data.hostname || device.hostname
     device.os = res.data.os || device.os
     device.lastError = undefined
     device.lastSyncedAt = new Date().toISOString()
+    this.ensureHealthMonitor()
     return this.toPublic(device)
   }
 
@@ -555,6 +669,7 @@ export class RemoteControlClient {
 
   async disconnectDevice(deviceId: string): Promise<void> {
     this.stopPoll(deviceId)
+    this.stopReconnect(deviceId)
     const device = this.devices.get(deviceId)
     if (!device) return
     if (device.tunnelId) {
@@ -564,14 +679,94 @@ export class RemoteControlClient {
     }
     device.status = 'disconnected'
     device.autoReconnect = false
+    device.reconnecting = false
+    device.retryCount = 0
+    device.nextRetryAt = undefined
     device.requestId = undefined
     device.verificationCode = undefined
     await this.persist()
   }
 
   /**
+   * Schedules background exponential-backoff reconnection for a paired offline device.
+   * When `immediate` is true, fires right away (e.g. triggered by peer-online event or broadcast).
+   */
+  scheduleReconnect(deviceId: string, immediate = false): void {
+    if (this.disposed) return
+    const device = this.devices.get(deviceId)
+    if (
+      !device ||
+      !device.grantToken ||
+      device.autoReconnect === false ||
+      device.status === 'connected' ||
+      device.status === 'pending-approval'
+    ) {
+      return
+    }
+
+    this.stopReconnect(deviceId)
+    device.reconnecting = true
+
+    if (device.mode === 'tsnet' && !this.isTsnetRunning()) {
+      device.nextRetryAt = undefined
+      return
+    }
+
+    const attemptIndex = Math.min(device.retryCount ?? 0, this.retryDelaysMs.length - 1)
+    const delayMs = immediate ? 0 : this.retryDelaysMs[attemptIndex]!
+    device.nextRetryAt = new Date(Date.now() + delayMs).toISOString()
+
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(deviceId)
+      void this.attemptBackgroundReconnect(deviceId)
+    }, delayMs)
+    timer.unref?.()
+    this.reconnectTimers.set(deviceId, timer)
+  }
+
+  private async attemptBackgroundReconnect(deviceId: string): Promise<void> {
+    if (this.disposed || this.inFlightReconnects.has(deviceId)) return
+    const device = this.devices.get(deviceId)
+    if (
+      !device ||
+      !device.grantToken ||
+      device.autoReconnect === false ||
+      device.status === 'connected' ||
+      device.status === 'pending-approval'
+    ) {
+      return
+    }
+    if (device.mode === 'tsnet' && !this.isTsnetRunning()) {
+      device.reconnecting = true
+      device.nextRetryAt = undefined
+      return
+    }
+
+    this.inFlightReconnects.add(deviceId)
+    try {
+      await this.refreshDeviceTree(deviceId, 8_000)
+    } catch {
+      const cur = this.devices.get(deviceId)
+      if (!cur || this.disposed) return
+      // If grantToken was cleared (401 revoked), stop retrying
+      if (!cur.grantToken || cur.autoReconnect === false) {
+        cur.reconnecting = false
+        cur.nextRetryAt = undefined
+        return
+      }
+      cur.status = 'disconnected'
+      cur.retryCount = (cur.retryCount ?? 0) + 1
+      cur.lastError = '对方离线，后台自动重连中…'
+      this.scheduleReconnect(deviceId, false)
+    } finally {
+      this.inFlightReconnects.delete(deviceId)
+    }
+  }
+
+  /**
    * Automatically reconnects persisted authorized devices of the given transport mode
    * (`direct` on plugin startup, `tsnet` once the embedded Tailscale node reaches `Running`).
+   * Devices that are currently offline enter background exponential-backoff retry automatically.
    */
   async reconnectSavedDevices(mode: ConnectionMode): Promise<void> {
     if (this.disposed) return
@@ -586,13 +781,84 @@ export class RemoteControlClient {
     await Promise.allSettled(
       candidates.map(async (d) => {
         if (this.disposed) return
-        try {
-          await this.refreshDeviceTree(d.id)
-        } catch (err) {
-          d.lastError = err instanceof Error ? err.message : String(err)
-        }
+        d.retryCount = 0
+        await this.attemptBackgroundReconnect(d.id)
       }),
     )
+  }
+
+  /**
+   * Event-driven instant wake-up when Tailscale NetMap reports peer(s) came back online.
+   */
+  notifyPeersOnline(hints: string[]): void {
+    if (this.disposed || !this.isTsnetRunning()) return
+    const normalized = new Set(hints.map(normalizeHostHint).filter(Boolean))
+    for (const d of this.devices.values()) {
+      if (
+        d.mode !== 'tsnet' ||
+        !d.grantToken ||
+        d.autoReconnect === false ||
+        d.status === 'connected' ||
+        d.status === 'pending-approval'
+      ) {
+        continue
+      }
+      if (normalized.size > 0) {
+        let targetHost = ''
+        try {
+          targetHost = normalizeHostHint(new URL(d.targetUrl).hostname)
+        } catch {
+          targetHost = normalizeHostHint(d.targetUrl)
+        }
+        const devHost = normalizeHostHint(d.hostname)
+        const devShort = devHost.split('.')[0] ?? devHost
+        const targetShort = targetHost.split('.')[0] ?? targetHost
+        const matched =
+          normalized.has(targetHost) ||
+          normalized.has(devHost) ||
+          normalized.has(devShort) ||
+          normalized.has(targetShort)
+        if (!matched) continue
+      }
+      d.retryCount = 0
+      this.scheduleReconnect(d.id, true)
+    }
+  }
+
+  /**
+   * Handles an active "I'm online!" wake-up broadcast from a controlled host (`POST /tailscale-rc/peer/online`).
+   * Verifies `grantProof === sha256("dsh-rc-online:" + grantToken)` so unauthenticated callers cannot trigger dials.
+   */
+  handlePeerOnlineBroadcast(payload: {
+    grantProof?: string
+    deviceName?: string
+    hostname?: string
+    os?: string
+  }): { matched: boolean; deviceId?: string } {
+    const proof = typeof payload.grantProof === 'string' ? payload.grantProof.trim().toLowerCase() : ''
+    if (!proof || proof.length !== 64) {
+      return { matched: false }
+    }
+    for (const d of this.devices.values()) {
+      if (!d.grantToken) continue
+      const expected = computeOnlineGrantProof(d.grantToken)
+      if (!safeHexEqual(expected, proof)) continue
+
+      if (payload.deviceName) d.name = payload.deviceName
+      if (payload.hostname) d.hostname = payload.hostname
+      if (payload.os) d.os = payload.os
+
+      if (d.autoReconnect !== false) {
+        d.retryCount = 0
+        if (d.status === 'connected') {
+          void this.refreshDeviceTree(d.id, 8_000).catch(() => undefined)
+        } else {
+          this.scheduleReconnect(d.id, true)
+        }
+      }
+      return { matched: true, deviceId: d.id }
+    }
+    return { matched: false }
   }
 
   async removeDevice(deviceId: string): Promise<boolean> {
@@ -604,9 +870,17 @@ export class RemoteControlClient {
 
   dispose(): void {
     this.disposed = true
+    if (this.healthTimer) {
+      clearInterval(this.healthTimer)
+      this.healthTimer = null
+    }
     for (const timer of this.pollTimers.values()) {
       clearTimeout(timer)
     }
     this.pollTimers.clear()
+    for (const timer of this.reconnectTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.reconnectTimers.clear()
   }
 }

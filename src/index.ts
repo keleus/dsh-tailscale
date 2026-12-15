@@ -137,6 +137,9 @@ export class TailscaleService extends Service {
   private prefs: PersistedPreferences = {}
   private autoExposedOnce = false
   private restoredTsnetConnectionsOnce = false
+  private tsnetRunning = false
+  private lastExposeUrl: string | null = null
+  private readonly onlinePeerKeys = new Set<string>()
 
   constructor(ctx: Context, config?: Partial<TailscalePluginConfig>) {
     super(ctx, 'tailscale')
@@ -153,21 +156,47 @@ export class TailscaleService extends Service {
       stateDir: this.tsnetStateDir,
     })
 
+    this.remoteClient = new RemoteControlClient({
+      filePath: join(this.baseDir, 'remote-devices.json'),
+      sidecar: this.sidecar,
+      getNodeHostname: () => this.effectiveHostname(),
+      isTsnetRunning: () => this.tsnetRunning,
+      getCallbackInfo: (mode) => this.getCallbackInfoForMode(mode),
+    })
+
     this.remoteHost = new RemoteControlHost({
       ctx,
       grantsFile: join(this.baseDir, 'remote-grants.json'),
       getLocalWebOrigin: () => this.getLocalDshOrigin(),
       getNodeHostname: () => this.effectiveHostname(),
-    })
-
-    this.remoteClient = new RemoteControlClient({
-      filePath: join(this.baseDir, 'remote-devices.json'),
-      sidecar: this.sidecar,
-      getNodeHostname: () => this.effectiveHostname(),
+      onPeerOnlineBroadcast: (payload) => this.remoteClient.handlePeerOnlineBroadcast(payload),
+      postViaTsnet: (targetOrigin, path, body) => this.postToTsnetPeer(targetOrigin, path, body),
     })
 
     this.sidecar.on('state', (status: NodeStatus) => {
-      if (status.backendState !== 'Running') return
+      this.tsnetRunning = status.backendState === 'Running'
+      this.lastExposeUrl = status.expose.active ? (status.expose.publicUrl || null) : null
+      if (!this.tsnetRunning) {
+        this.onlinePeerKeys.clear()
+        return
+      }
+
+      // Detect peers that just transitioned offline -> online in Tailscale NetMap
+      const currentOnline = new Set<string>()
+      const newlyOnlineHints: string[] = []
+      for (const peer of status.peers ?? []) {
+        if (!peer.online) continue
+        const key = peer.id || peer.dnsName || peer.hostname
+        if (!key) continue
+        currentOnline.add(key)
+        if (!this.onlinePeerKeys.has(key)) {
+          if (peer.hostname) newlyOnlineHints.push(peer.hostname)
+          if (peer.dnsName) newlyOnlineHints.push(peer.dnsName)
+          for (const ip of peer.tailscaleIPs ?? []) newlyOnlineHints.push(ip)
+        }
+      }
+      this.onlinePeerKeys.clear()
+      for (const k of currentOnline) this.onlinePeerKeys.add(k)
 
       if (
         (this.effectiveAutoExpose() || this.prefs.exposeActive === true) &&
@@ -183,6 +212,9 @@ export class TailscaleService extends Service {
               preferHttps: this.effectivePreferHttps(),
               pairingCode: this.effectiveServerPairingCode() || undefined,
             })
+            .then(() => {
+              void this.remoteHost.broadcastOnline(['tsnet'])
+            })
             .catch(() => {
               this.autoExposedOnce = false
             })
@@ -192,6 +224,8 @@ export class TailscaleService extends Service {
       if (!this.restoredTsnetConnectionsOnce) {
         this.restoredTsnetConnectionsOnce = true
         void this.restoreTsnetConnections(status)
+      } else if (newlyOnlineHints.length > 0) {
+        this.remoteClient.notifyPeersOnline(newlyOnlineHints)
       }
     })
   }
@@ -216,7 +250,9 @@ export class TailscaleService extends Service {
     }, 'dsh-tailscale: routes and sidecar lifecycle')
 
     // Immediately restore previously authorized LAN / direct remote-control devices
+    // and broadcast online presence to any authorized direct controllers
     void this.remoteClient.reconnectSavedDevices('direct')
+    void this.remoteHost.broadcastOnline(['direct'])
 
     // Auto-resume embedded tsnet node if explicitly enabled, previously logged in, or state exists on disk
     if (this.sidecar.isBinaryAvailable() && this.prefs.tsnetEnabled !== false) {
@@ -228,6 +264,52 @@ export class TailscaleService extends Service {
         void this.resumeTsnetSilently().catch((err) => {
           this.owner.logger?.warn?.('dsh-tailscale auto-resume failed:', err)
         })
+      }
+    }
+  }
+
+  private getCallbackInfoForMode(mode: ConnectionMode): { url: string; mode: ConnectionMode } | null {
+    if (mode === 'tsnet') {
+      if (this.lastExposeUrl) {
+        return { url: this.lastExposeUrl, mode: 'tsnet' }
+      }
+      return null
+    }
+    const localOrigin = this.remoteHost.getOrigin()
+    return localOrigin ? { url: localOrigin, mode: 'direct' } : null
+  }
+
+  private async postToTsnetPeer(targetOrigin: string, path: string, body: unknown): Promise<void> {
+    if (!this.tsnetRunning) return
+    const status = await this.sidecar.status().catch(() => null)
+    const existing = status?.tunnels.find((t) => {
+      try {
+        return new URL(t.targetUrl).origin === new URL(targetOrigin).origin
+      } catch {
+        return false
+      }
+    })
+    let localOrigin = existing?.localUrl ?? null
+    let tempTunnelId: string | null = null
+    if (!localOrigin) {
+      const tun = await this.sidecar.connect({ targetUrl: targetOrigin })
+      localOrigin = tun.localUrl
+      tempTunnelId = tun.id
+    }
+    try {
+      const endpoint = new URL(path, localOrigin.endsWith('/') ? localOrigin : `${localOrigin}/`).toString()
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(5_000),
+      })
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`)
+      }
+    } finally {
+      if (tempTunnelId) {
+        await this.sidecar.disconnect({ id: tempTunnelId }).catch(() => undefined)
       }
     }
   }
@@ -479,6 +561,8 @@ export class TailscaleService extends Service {
       preferHttps,
       pairingCode: pairingCode || undefined,
     })
+    // Notify authorized Tailscale controllers that this host is now reachable
+    void this.remoteHost.broadcastOnline(['tsnet'])
     return this.getSnapshot()
   }
 
