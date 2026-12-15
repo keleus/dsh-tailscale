@@ -1,13 +1,15 @@
+import type { PairingStore } from './pairing-store.js'
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { readFile } from 'node:fs/promises'
+import { createServer as createTlsServer, type Server as TlsServer } from 'node:https'
+import { BlockList, isIP } from 'node:net'
+import { endpoint, requestLifetime, requestLimit, responseLimit, verifyCall } from './rc-protocol.js'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { hostname as osHostname, platform as osPlatform } from 'node:os'
-import { dirname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {
   AuthorizedController,
-  ConnectionMode,
   ForwardedApprovalRequest,
   ForwardedQuestionItem,
   ForwardedQuestionRequest,
@@ -19,32 +21,30 @@ import type {
   RemoteSessionNode,
 } from './types.js'
 
-interface PersistedGrant extends AuthorizedController {
-  token: string
-}
-
 interface PendingAuthRecord extends IncomingAuthRequest {
-  callbackUrl?: string
-  callbackMode?: ConnectionMode
-  issuedToken?: string
-  tokenDelivered?: boolean
+  publicKey: string
+  grantId?: string
 }
 
-function computeOnlineGrantProof(grantToken: string): string {
-  return createHash('sha256').update(`dsh-rc-online:${grantToken}`).digest('hex')
+interface Grant extends AuthorizedController {
+  requestId: string
+  publicKey: string
 }
 
-function sanitizeCallbackUrl(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined
-  const trimmed = raw.trim()
-  if (!trimmed) return undefined
-  try {
-    const u = new URL(trimmed)
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined
-    return u.origin
-  } catch {
-    return undefined
-  }
+// Never bind the direct listener to a wildcard or a public interface.
+const directNetworks = new BlockList()
+directNetworks.addSubnet('127.0.0.0', 8)
+directNetworks.addSubnet('10.0.0.0', 8)
+directNetworks.addSubnet('100.64.0.0', 10)
+directNetworks.addSubnet('172.16.0.0', 12)
+directNetworks.addSubnet('192.168.0.0', 16)
+directNetworks.addAddress('::1', 'ipv6')
+directNetworks.addSubnet('fc00::', 7, 'ipv6')
+
+export interface DirectListener {
+  origin: string
+  certFile: string
+  keyFile: string
 }
 
 interface PendingApprovalEntry {
@@ -56,8 +56,6 @@ interface PendingQuestionEntry {
   request: ForwardedQuestionRequest
   resolve: (answer: unknown) => void
 }
-
-const AUTH_REQUEST_TTL_MS = 5 * 60_000
 
 function friendlyDeviceName(): string {
   const raw = osHostname().replace(/\.local$/i, '')
@@ -92,6 +90,8 @@ function safeEqual(a: string, b: string): boolean {
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload)
+  if (Buffer.byteLength(body) > responseLimit)
+    return sendJson(res, 413, { ok: false, error: 'response too large' })
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
@@ -105,7 +105,7 @@ async function readBodyJson<T extends Record<string, unknown>>(req: IncomingMess
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     total += buf.length
-    if (total > 2 * 1024 * 1024) {
+    if (total > requestLimit) {
       throw new Error('request body too large')
     }
     chunks.push(buf)
@@ -120,9 +120,7 @@ async function readBodyJson<T extends Record<string, unknown>>(req: IncomingMess
 }
 
 function extractSessionTitle(summary: Record<string, unknown>): string {
-  const projections = summary.projections as
-    | { values?: Record<string, unknown> }
-    | undefined
+  const projections = summary.projections as { values?: Record<string, unknown> } | undefined
   const values = projections?.values ?? {}
   const candidates = [
     values.sessionTitle,
@@ -174,52 +172,121 @@ function extractDisplayReason(req: Record<string, unknown>): string | undefined 
   return undefined
 }
 
-/**
- * Runs on the Controlled Host (works in both DSH Desktop and DSH Web).
- * - Exposes `/tailscale-rc/*` on a loopback HTTP port (and proxies all other routes to local DSH WebServer if mounted)
- * - Enforces explicit user approval (with 6-digit verification code) before issuing a remote control grant token
- * - Forwards workspaces, sessions, full event logs, prompts, cancellations, tool approval requests, and user questions
- */
+// The bridge key is exchanged only over sidecar stdio. A local socket alone conveys no authority.
 export class RemoteControlHost {
   private readonly ctx: Context
-  private readonly grantsFile: string
-  private readonly getLocalWebOrigin: () => string | null
   private readonly getNodeHostname: () => string
-  private readonly onPeerOnlineBroadcast?: (payload: {
-    grantProof?: string
-    deviceName?: string
-    hostname?: string
-    os?: string
-  }) => { matched: boolean; deviceId?: string }
-  private readonly postViaTsnet?: (targetOrigin: string, path: string, body: unknown) => Promise<void>
-
+  private bridgeKey = ''
+  private pairingCode = ''
+  private direct: TlsServer | null = null
+  private directCode = ''
+  private readonly replay = new Map<string, number>()
+  private readonly limits = new Map<string, { count: number; until: number }>()
+  private active = 0
+  private sweep?: NodeJS.Timeout
   private server: Server | null = null
   private listenedPort: number | null = null
   private readonly pendingAuth = new Map<string, PendingAuthRecord>()
-  private readonly grants = new Map<string, PersistedGrant>()
+  private readonly grants = new Map<string, Grant>()
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>()
   private readonly pendingQuestions = new Map<string, PendingQuestionEntry>()
   private readonly disposers: Array<() => void> = []
 
-  constructor(options: {
-    ctx: Context
-    grantsFile: string
-    getLocalWebOrigin: () => string | null
-    getNodeHostname: () => string
-    onPeerOnlineBroadcast?: (payload: {
-      grantProof?: string
-      deviceName?: string
-      hostname?: string
-      os?: string
-    }) => { matched: boolean; deviceId?: string }
-    postViaTsnet?: (targetOrigin: string, path: string, body: unknown) => Promise<void>
-  }) {
+  private readonly store?: PairingStore
+  private epoch = ''
+  constructor(options: { store?: PairingStore; ctx: Context; getNodeHostname: () => string }) {
+    this.store = options.store
     this.ctx = options.ctx
-    this.grantsFile = options.grantsFile
-    this.getLocalWebOrigin = options.getLocalWebOrigin
     this.getNodeHostname = options.getNodeHostname
-    this.onPeerOnlineBroadcast = options.onPeerOnlineBroadcast
-    this.postViaTsnet = options.postViaTsnet
+  }
+
+  enableBridge(code = ''): string {
+    this.disableBridge()
+    this.pairingCode = code
+    this.bridgeKey = randomBytes(32).toString('base64url')
+    return this.bridgeKey
+  }
+
+  disableBridge(): void {
+    this.bridgeKey = ''
+    this.pairingCode = ''
+    this.clearPending('tsnet:')
+    this.server?.closeAllConnections()
+  }
+
+  private clearPending(prefix: string): void {
+    for (const [id, r] of this.pendingAuth) if (r.peerId.startsWith(prefix)) this.pendingAuth.delete(id)
+    this.releaseIfIdle()
+  }
+
+  private hasActiveGrants() {
+    return [...this.grants.values()].some((g) =>
+      g.peerId.startsWith('direct:') ? this.directActive : !!this.bridgeKey,
+    )
+  }
+
+  private releaseIfIdle(): void {
+    if (this.hasActiveGrants()) return
+    for (const e of this.pendingApprovals.values()) e.resolve('cancelled')
+    for (const e of this.pendingQuestions.values()) e.resolve(undefined)
+  }
+
+  get directActive() {
+    return Boolean(this.direct?.listening)
+  }
+
+  async startDirect(config: DirectListener, code: string): Promise<void> {
+    const u = new URL(config.origin)
+    const ip = u.hostname.replace(/^\[|\]$/g, '')
+    if (
+      u.protocol !== 'https:' ||
+      !isIP(ip) ||
+      !directNetworks.check(ip, isIP(ip) === 6 ? 'ipv6' : 'ipv4') ||
+      u.origin !== config.origin ||
+      !u.port ||
+      code.length < 16 ||
+      code.length > 128 ||
+      this.direct
+    )
+      throw new Error(
+        'Direct mode requires a specific HTTPS IP:port and a new pairing code (16–128 characters)',
+      )
+    const srv = createTlsServer(
+      {
+        key: await readFile(config.keyFile),
+        cert: await readFile(config.certFile),
+        minVersion: 'TLSv1.2',
+      },
+      (req, res) => {
+        if (req.headers.host !== u.host || this.direct !== srv) {
+          res.writeHead(403).end()
+          return
+        }
+        this.accept(req, res, 'direct:' + req.socket.remoteAddress)
+      },
+    )
+    this.harden(srv)
+    await new Promise<void>((ok, fail) => {
+      srv.once('error', fail)
+      srv.listen(Number(u.port), ip, () => {
+        srv.off('error', fail)
+        ok()
+      })
+    })
+    this.directCode = code
+    this.direct = srv
+  }
+
+  async stopDirect(): Promise<void> {
+    const srv = this.direct
+    this.direct = null
+    this.directCode = ''
+    this.clearPending('direct:')
+    if (srv)
+      await new Promise<void>((done) => {
+        srv.close(() => done())
+        srv.closeAllConnections()
+      })
   }
 
   getOrigin(): string | null {
@@ -234,47 +301,36 @@ export class RemoteControlHost {
     return friendlyOsName()
   }
 
+  private harden(srv: Server): void {
+    srv.maxConnections = 64
+    srv.headersTimeout = 5000
+    srv.requestTimeout = 10000
+    srv.setTimeout(25_000)
+    srv.on('upgrade', (_req, socket) => socket.destroy())
+    srv.on('connect', (_req, socket) => socket.destroy())
+  }
+
   async start(): Promise<void> {
-    await this.loadGrants()
-    this.attachHostHooks()
-
     if (this.server) return
+    this.epoch = randomBytes(32).toString('base64url')
+    for (const grant of this.store?.get<Grant[]>('controllers') ?? []) this.grants.set(grant.id, grant)
+    this.attachHostHooks()
+    this.sweep = setInterval(() => this.prune(), 15_000)
+    this.sweep.unref()
     const srv = createServer((req, res) => {
-      void this.handleHttpRequest(req, res)
-    })
-
-    // Forward WebSocket upgrades for non-/tailscale-rc/* paths to local DSH WebServer when active
-    srv.on('upgrade', (req, socket, head) => {
-      const origin = this.getLocalWebOrigin()
-      if (!origin || (req.url ?? '').startsWith('/tailscale-rc/')) {
-        socket.destroy()
+      const peer = req.headers['x-dsh-peer']
+      if (
+        req.headers.host !== '127.0.0.1:' + this.listenedPort ||
+        typeof peer !== 'string' ||
+        !/^[\w-]{1,100}$/.test(peer) ||
+        !safeEqual(this.bridgeKey, String(req.headers['x-dsh-bridge'] ?? ''))
+      ) {
+        sendJson(res, 401, { ok: false, error: 'private listener' })
         return
       }
-      const target = new URL(origin)
-      const upstream = httpRequest({
-        hostname: target.hostname,
-        port: target.port || (target.protocol === 'https:' ? 443 : 80),
-        path: req.url,
-        method: req.method,
-        headers: { ...req.headers, host: target.host },
-      })
-      upstream.on('upgrade', (upRes, upSocket, upHead) => {
-        const statusLine = `HTTP/${upRes.httpVersion} ${upRes.statusCode ?? 101} ${upRes.statusMessage ?? 'Switching Protocols'}\r\n`
-        const rawHeaders = Object.entries(upRes.headers)
-          .flatMap(([k, v]) => (Array.isArray(v) ? v.map((item) => `${k}: ${item}`) : v !== undefined ? [`${k}: ${v}`] : []))
-          .join('\r\n')
-        socket.write(`${statusLine}${rawHeaders}\r\n\r\n`)
-        if (upHead.length > 0) socket.write(upHead)
-        if (head.length > 0) upSocket.write(head)
-        upSocket.pipe(socket)
-        socket.pipe(upSocket)
-        socket.on('error', () => upSocket.destroy())
-        upSocket.on('error', () => socket.destroy())
-      })
-      upstream.on('error', () => socket.destroy())
-      upstream.end()
+      this.accept(req, res, 'tsnet:' + peer)
     })
-
+    this.harden(srv)
     await new Promise<void>((resolveListen, rejectListen) => {
       srv.once('error', rejectListen)
       srv.listen(0, '127.0.0.1', () => {
@@ -288,6 +344,9 @@ export class RemoteControlHost {
   }
 
   async dispose(): Promise<void> {
+    clearInterval(this.sweep)
+    this.disableBridge()
+    await this.stopDirect()
     for (const d of this.disposers.splice(0)) {
       try {
         d()
@@ -312,161 +371,67 @@ export class RemoteControlHost {
     }
   }
 
-  private async loadGrants(): Promise<void> {
-    try {
-      const raw = await readFile(this.grantsFile, 'utf8')
-      const parsed = JSON.parse(raw) as { grants?: PersistedGrant[] }
-      if (Array.isArray(parsed.grants)) {
-        this.grants.clear()
-        for (const g of parsed.grants) {
-          if (g && typeof g.id === 'string' && typeof g.token === 'string') {
-            this.grants.set(g.id, g)
-          }
-        }
-      }
-    } catch {
-      this.grants.clear()
-    }
-  }
-
-  private async persistGrants(): Promise<void> {
-    await mkdir(dirname(this.grantsFile), { recursive: true, mode: 0o700 })
-    const tmp = `${this.grantsFile}.${randomUUID()}.tmp`
-    await writeFile(
-      tmp,
-      JSON.stringify({ version: 1, grants: [...this.grants.values()] }, null, 2),
-      { encoding: 'utf8', mode: 0o600 },
-    )
-    await rename(tmp, this.grantsFile)
-  }
-
-  private pruneExpiredAuth(): void {
+  private prune(): void {
     const now = Date.now()
-    for (const [id, rec] of this.pendingAuth) {
-      if (rec.status === 'pending' && Date.parse(rec.expiresAt) <= now) {
-        rec.status = 'expired'
-      }
-      if (Date.parse(rec.expiresAt) + 10 * 60_000 <= now) {
-        this.pendingAuth.delete(id)
-      }
-    }
+    for (const [id, r] of this.pendingAuth) if (Date.parse(r.expiresAt) <= now) this.pendingAuth.delete(id)
+    for (const [id, b] of this.limits) if (b.until <= now) this.limits.delete(id)
+    this.releaseIfIdle()
   }
 
   getIncomingRequests(): IncomingAuthRequest[] {
-    this.pruneExpiredAuth()
+    this.prune()
     return [...this.pendingAuth.values()]
       .filter((r) => r.status === 'pending')
-      .map(({ issuedToken: _t, tokenDelivered: _d, ...pub }) => pub)
+      .map(({ publicKey, grantId, ...r }) => r)
   }
 
   getAuthorizedControllers(): AuthorizedController[] {
-    return [...this.grants.values()].map(({ token: _t, ...pub }) => pub)
+    this.prune()
+    return [...this.grants.values()].map(({ publicKey, requestId, ...g }) => g)
   }
 
-  async decideIncomingRequest(requestId: string, approve: boolean): Promise<IncomingAuthRequest> {
-    this.pruneExpiredAuth()
-    const rec = this.pendingAuth.get(requestId)
-    if (!rec) {
-      throw new Error(`Authorization request ${requestId} not found`)
-    }
-    if (rec.status !== 'pending') {
-      throw new Error(`Authorization request ${requestId} is already ${rec.status}`)
-    }
-
+  async decideIncomingRequest(id: string, approve: boolean): Promise<IncomingAuthRequest> {
+    this.prune()
+    const r = this.pendingAuth.get(id)
+    if (!r || r.status !== 'pending') throw new Error('Unknown or expired request')
     if (approve) {
-      const token = randomBytes(32).toString('base64url')
+      if (this.grants.size >= 32) throw new Error('Too many paired devices')
       const now = new Date().toISOString()
-      // Replace any previous grant for the same clientId
-      for (const [gid, existing] of this.grants) {
-        if (existing.clientId === rec.clientId) {
-          this.grants.delete(gid)
-        }
-      }
-      const grant: PersistedGrant = {
-        id: `grant-${randomUUID().slice(0, 8)}`,
-        clientId: rec.clientId,
-        clientName: rec.clientName,
-        clientHost: rec.clientHost,
-        clientOs: rec.clientOs,
-        ...(rec.callbackUrl ? { callbackUrl: rec.callbackUrl } : {}),
-        ...(rec.callbackMode ? { callbackMode: rec.callbackMode } : {}),
+      const grantId = randomBytes(32).toString('base64url')
+      const grant: Grant = {
+        requestId: r.requestId,
+        id: grantId,
+        publicKey: r.publicKey,
+        peerId: r.peerId,
+        clientId: r.clientId,
+        clientName: r.clientName,
+        clientHost: r.clientHost,
+        clientOs: r.clientOs,
         createdAt: now,
         lastSeenAt: now,
-        token,
       }
-      this.grants.set(grant.id, grant)
-      await this.persistGrants()
-      rec.status = 'approved'
-      rec.issuedToken = token
-    } else {
-      rec.status = 'rejected'
+      this.store?.save('controllers', [...this.grants.values(), grant])
+      this.grants.set(grantId, grant)
+      r.grantId = grantId
     }
-
-    const { issuedToken: _t, tokenDelivered: _d, ...pub } = rec
-    return pub
+    r.status = approve ? 'approved' : 'rejected'
+    this.ctx.logger?.info?.('DSH pairing %s for %s (%s)', r.status, r.peerId, r.clientId.slice(0, 12))
+    const { publicKey, grantId, ...result } = r
+    return result
   }
 
-  async revokeGrant(grantId: string): Promise<boolean> {
-    if (!this.grants.delete(grantId)) return false
-    await this.persistGrants()
-    return true
-  }
-
-  /**
-   * Actively notifies previously authorized controllers that this controlled device is now online,
-   * allowing them to reconnect immediately without waiting for their next backoff timer.
-   * Uses a SHA-256 grant proof (`dsh-rc-online:<token>`) so the raw Bearer token is never transmitted.
-   */
-  async broadcastOnline(modes?: ConnectionMode[]): Promise<{ attempted: number; delivered: number }> {
-    const modeFilter = modes && modes.length > 0 ? new Set(modes) : null
-    const targets = [...this.grants.values()].filter((g) => {
-      if (!g.callbackUrl) return false
-      const mode: ConnectionMode = g.callbackMode === 'tsnet' ? 'tsnet' : 'direct'
-      return !modeFilter || modeFilter.has(mode)
-    })
-    if (targets.length === 0) return { attempted: 0, delivered: 0 }
-
-    let delivered = 0
-    await Promise.allSettled(
-      targets.map(async (grant) => {
-        const payload = {
-          grantProof: computeOnlineGrantProof(grant.token),
-          deviceName: this.getDeviceName(),
-          hostname: this.getNodeHostname(),
-          os: this.getOsName(),
-        }
-        const mode: ConnectionMode = grant.callbackMode === 'tsnet' ? 'tsnet' : 'direct'
-        if (mode === 'tsnet') {
-          if (!this.postViaTsnet) return
-          await this.postViaTsnet(grant.callbackUrl!, '/tailscale-rc/peer/online', payload)
-          delivered++
-          return
-        }
-        const endpoint = new URL('/tailscale-rc/peer/online', grant.callbackUrl!).toString()
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(4_000),
-        })
-        if (res.ok) delivered++
-      }),
+  async revokeGrant(id: string): Promise<boolean> {
+    if (!this.grants.has(id)) return false
+    this.store?.save(
+      'controllers',
+      [...this.grants.values()].filter((g) => g.id !== id),
     )
-    return { attempted: targets.length, delivered }
-  }
-
-  private authenticateBearer(req: IncomingMessage): PersistedGrant | null {
-    const auth = req.headers.authorization ?? ''
-    if (!auth.startsWith('Bearer ')) return null
-    const candidate = auth.slice('Bearer '.length).trim()
-    if (!candidate) return null
-    for (const grant of this.grants.values()) {
-      if (safeEqual(grant.token, candidate)) {
-        grant.lastSeenAt = new Date().toISOString()
-        return grant
-      }
-    }
-    return null
+    for (const [rid, r] of this.pendingAuth) if (r.grantId === id) this.pendingAuth.delete(rid)
+    const g = this.grants.get(id)
+    const removed = this.grants.delete(id)
+    if (g) this.ctx.logger?.info?.('DSH pairing revoked for %s (%s)', g.peerId, g.clientId.slice(0, 12))
+    this.releaseIfIdle()
+    return removed
   }
 
   private attachHostHooks(): void {
@@ -485,11 +450,11 @@ export class RemoteControlHost {
       'approval/request',
       async function (this: unknown, rawReq: unknown, rawNext: unknown) {
         const next = rawNext as () => Promise<string>
-        if (thisHost.grants.size === 0) {
+        if (!thisHost.hasActiveGrants()) {
           return next()
         }
         const req = (rawReq ?? {}) as Record<string, unknown>
-        const id = `appr-${randomUUID().slice(0, 10)}`
+        const id = `appr-${randomUUID()}`
         const sessionId = extractSessionIdFromScope(this, req)
         const forwarded: ForwardedApprovalRequest = {
           id,
@@ -541,10 +506,12 @@ export class RemoteControlHost {
             })
         })
 
+        const timeout = setTimeout(() => resolveRemote('cancelled'), 5 * 60_000)
         try {
           const winner = await Promise.race([remotePromise, localPromise])
           return winner
         } finally {
+          clearTimeout(timeout)
           settled = true
           thisHost.pendingApprovals.delete(id)
           signal?.removeEventListener('abort', onAbort)
@@ -559,11 +526,11 @@ export class RemoteControlHost {
       'user-questions/request',
       async function (this: unknown, rawReq: unknown, rawNext: unknown) {
         const next = rawNext as () => Promise<unknown>
-        if (thisHost.grants.size === 0) {
+        if (!thisHost.hasActiveGrants()) {
           return next()
         }
         const req = (rawReq ?? {}) as Record<string, unknown>
-        const id = `q-${randomUUID().slice(0, 10)}`
+        const id = `q-${randomUUID()}`
         const sessionId = extractSessionIdFromScope(this, req)
         const rawQuestions = Array.isArray(req.questions) ? req.questions : []
         const questions: ForwardedQuestionItem[] = rawQuestions.map((q) => {
@@ -632,9 +599,11 @@ export class RemoteControlHost {
             })
         })
 
+        const timeout = setTimeout(() => resolveRemote(undefined), 5 * 60_000)
         try {
           return await Promise.race([remotePromise, localPromise])
         } finally {
+          clearTimeout(timeout)
           settled = true
           thisHost.pendingQuestions.delete(id)
           signal?.removeEventListener('abort', onAbort)
@@ -645,251 +614,160 @@ export class RemoteControlHost {
     this.disposers.push(offQuestion)
   }
 
-  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    const pathname = url.pathname
-
-    if (!pathname.startsWith('/tailscale-rc/')) {
-      this.proxyToLocalWebServer(req, res)
-      return
+  private allow(key: string, max: number): boolean {
+    let b = this.limits.get(key)
+    if (!b || b.until <= Date.now()) {
+      if (this.limits.size >= 512) return false
+      this.limits.set(key, (b = { count: 0, until: Date.now() + 60_000 }))
     }
-
-    try {
-      // 1. Handshake: Request Remote Control Authorization (unauthenticated)
-      if (req.method === 'POST' && pathname === '/tailscale-rc/auth/request') {
-        const body = await readBodyJson<{
-          clientId?: string
-          clientName?: string
-          clientHost?: string
-          clientOs?: string
-          callbackUrl?: string
-          callbackMode?: string
-        }>(req)
-        const clientId = String(body.clientId ?? '').trim() || `client-${randomUUID().slice(0, 8)}`
-        const clientName = String(body.clientName ?? '').trim() || 'Remote DSH'
-        const clientHost = String(body.clientHost ?? '').trim() || 'unknown'
-        const clientOs = String(body.clientOs ?? '').trim() || 'unknown'
-        const callbackUrl = sanitizeCallbackUrl(body.callbackUrl)
-        const callbackMode: ConnectionMode | undefined =
-          callbackUrl ? (body.callbackMode === 'tsnet' ? 'tsnet' : 'direct') : undefined
-
-        this.pruneExpiredAuth()
-        const now = Date.now()
-        const requestId = `req-${randomUUID().slice(0, 10)}`
-        const record: PendingAuthRecord = {
-          requestId,
-          clientId,
-          clientName,
-          clientHost,
-          clientOs,
-          ...(callbackUrl ? { callbackUrl, callbackMode } : {}),
-          verificationCode: generateVerificationCode(),
-          status: 'pending',
-          createdAt: new Date(now).toISOString(),
-          expiresAt: new Date(now + AUTH_REQUEST_TTL_MS).toISOString(),
-        }
-        this.pendingAuth.set(requestId, record)
-        sendJson(res, 200, {
-          ok: true,
-          data: {
-            requestId: record.requestId,
-            verificationCode: record.verificationCode,
-            status: record.status,
-            deviceName: this.getDeviceName(),
-            hostname: this.getNodeHostname(),
-            os: this.getOsName(),
-            expiresAt: record.expiresAt,
-          },
-        })
-        return
-      }
-
-      // 2. Handshake poll: check approval status
-      if (req.method === 'GET' && pathname === '/tailscale-rc/auth/status') {
-        this.pruneExpiredAuth()
-        const requestId = url.searchParams.get('requestId')?.trim() ?? ''
-        const rec = this.pendingAuth.get(requestId)
-        if (!rec) {
-          sendJson(res, 404, { ok: false, error: 'authorization request not found or expired' })
-          return
-        }
-        let grantToken: string | undefined
-        if (rec.status === 'approved' && rec.issuedToken && !rec.tokenDelivered) {
-          grantToken = rec.issuedToken
-          rec.tokenDelivered = true
-          rec.issuedToken = undefined
-        }
-        sendJson(res, 200, {
-          ok: true,
-          data: {
-            requestId: rec.requestId,
-            status: rec.status,
-            deviceName: this.getDeviceName(),
-            hostname: this.getNodeHostname(),
-            os: this.getOsName(),
-            ...(grantToken ? { grantToken } : {}),
-          },
-        })
-        return
-      }
-
-      // 2b. Peer Online Wake-up Broadcast (authenticated via SHA-256 grantProof, not raw Bearer)
-      if (req.method === 'POST' && pathname === '/tailscale-rc/peer/online') {
-        const body = await readBodyJson<{
-          grantProof?: string
-          deviceName?: string
-          hostname?: string
-          os?: string
-        }>(req)
-        const result = this.onPeerOnlineBroadcast?.(body) ?? { matched: false }
-        if (!result.matched) {
-          sendJson(res, 401, { ok: false, error: 'unknown grant proof' })
-          return
-        }
-        sendJson(res, 200, { ok: true, data: result })
-        return
-      }
-
-      // 3. All remaining endpoints require an approved Bearer grant token!
-      const grant = this.authenticateBearer(req)
-      if (!grant) {
-        sendJson(res, 401, {
-          ok: false,
-          error: 'unauthorized: remote control requires explicit approval from this device',
-        })
-        return
-      }
-
-      // Refresh controller callback URL if supplied in request headers
-      const headerCbUrl = sanitizeCallbackUrl(req.headers['x-dsh-callback-url'])
-      if (headerCbUrl) {
-        const headerCbMode: ConnectionMode =
-          req.headers['x-dsh-callback-mode'] === 'tsnet' ? 'tsnet' : 'direct'
-        if (grant.callbackUrl !== headerCbUrl || grant.callbackMode !== headerCbMode) {
-          grant.callbackUrl = headerCbUrl
-          grant.callbackMode = headerCbMode
-          void this.persistGrants().catch(() => undefined)
-        }
-      }
-
-      // 4. GET /tailscale-rc/tree
-      if (req.method === 'GET' && pathname === '/tailscale-rc/tree') {
-        const tree = await this.buildDeviceTree()
-        sendJson(res, 200, { ok: true, data: tree })
-        return
-      }
-
-      // 5. POST /tailscale-rc/sessions/create
-      if (req.method === 'POST' && pathname === '/tailscale-rc/sessions/create') {
-        const body = await readBodyJson<{ workspaceId?: string; cwd?: string }>(req)
-        const created = await this.createLocalSession(body)
-        sendJson(res, 200, { ok: true, data: created })
-        return
-      }
-
-      // 6. Session routes: /tailscale-rc/sessions/:id/(events|prompt|cancel)
-      const sessionMatch = /^\/tailscale-rc\/sessions\/([^/]+)\/(events|prompt|cancel)$/.exec(pathname)
-      if (sessionMatch) {
-        const sessionId = decodeURIComponent(sessionMatch[1]!)
-        const action = sessionMatch[2]!
-        if (req.method === 'GET' && action === 'events') {
-          const detail = await this.readSessionDetail(sessionId)
-          sendJson(res, 200, { ok: true, data: detail })
-          return
-        }
-        if (req.method === 'POST' && action === 'prompt') {
-          const body = await readBodyJson<{ text?: string }>(req)
-          const text = String(body.text ?? '').trim()
-          if (!text) {
-            sendJson(res, 400, { ok: false, error: 'prompt text is required' })
-            return
-          }
-          await this.sendPromptToLocalSession(sessionId, text)
-          sendJson(res, 200, { ok: true, data: { accepted: true } })
-          return
-        }
-        if (req.method === 'POST' && action === 'cancel') {
-          await this.cancelLocalSession(sessionId)
-          sendJson(res, 200, { ok: true, data: { cancelled: true } })
-          return
-        }
-      }
-
-      // 7. Approval decision: POST /tailscale-rc/approvals/:id/decide
-      const approvalMatch = /^\/tailscale-rc\/approvals\/([^/]+)\/decide$/.exec(pathname)
-      if (approvalMatch && req.method === 'POST') {
-        const approvalId = decodeURIComponent(approvalMatch[1]!)
-        const body = await readBodyJson<{ decision?: string }>(req)
-        const decision = body.decision === 'allowed-once' ? 'allowed-once' : 'rejected'
-        const entry = this.pendingApprovals.get(approvalId)
-        if (!entry) {
-          sendJson(res, 404, { ok: false, error: 'approval request already settled or not found' })
-          return
-        }
-        entry.resolve(decision)
-        sendJson(res, 200, { ok: true, data: { id: approvalId, decision } })
-        return
-      }
-
-      // 8. Question answer: POST /tailscale-rc/questions/:id/answer
-      const questionMatch = /^\/tailscale-rc\/questions\/([^/]+)\/answer$/.exec(pathname)
-      if (questionMatch && req.method === 'POST') {
-        const questionId = decodeURIComponent(questionMatch[1]!)
-        const body = await readBodyJson<{ answers?: unknown }>(req)
-        const entry = this.pendingQuestions.get(questionId)
-        if (!entry) {
-          sendJson(res, 404, { ok: false, error: 'question request already settled or not found' })
-          return
-        }
-        entry.resolve({ answers: body.answers ?? {} })
-        sendJson(res, 200, { ok: true, data: { id: questionId, answered: true } })
-        return
-      }
-
-      sendJson(res, 404, { ok: false, error: `unknown remote-control route: ${pathname}` })
-    } catch (err) {
-      sendJson(res, 500, {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      })
-    }
+    return ++b.count <= max
   }
 
-  private proxyToLocalWebServer(req: IncomingMessage, res: ServerResponse): void {
-    const origin = this.getLocalWebOrigin()
-    if (!origin) {
-      sendJson(res, 200, {
-        ok: true,
-        service: 'dsh-tailscale-remote-control',
-        deviceName: this.getDeviceName(),
-        hostname: this.getNodeHostname(),
-        os: this.getOsName(),
-      })
+  private accept(req: IncomingMessage, res: ServerResponse, peer: string): void {
+    if (
+      req.url !== endpoint ||
+      req.method !== 'POST' ||
+      req.headers.origin !== undefined ||
+      req.headers['sec-fetch-site'] !== undefined ||
+      req.headers['content-type'] !== 'application/json'
+    ) {
+      sendJson(res, 403, { ok: false, error: 'unsupported request' })
       return
     }
-    const target = new URL(origin)
-    const upstream = httpRequest(
-      {
-        hostname: target.hostname,
-        port: target.port || (target.protocol === 'https:' ? 443 : 80),
-        path: req.url,
-        method: req.method,
-        headers: {
-          ...req.headers,
-          host: target.host,
-        },
-      },
-      (upRes) => {
-        res.writeHead(upRes.statusCode ?? 502, upRes.headers)
-        upRes.pipe(res)
-      },
-    )
-    upstream.on('error', (err) => {
-      if (!res.headersSent) {
-        sendJson(res, 502, { ok: false, error: `local DSH upstream error: ${err.message}` })
+    if (this.active >= 32 || !this.allow(peer, 240)) {
+      sendJson(res, 429, { ok: false, error: 'rate limited' })
+      return
+    }
+    this.active++
+    void this.handleHttpRequest(req, res, peer)
+      .catch(() => {
+        if (!res.headersSent && !res.destroyed)
+          sendJson(res, 400, { ok: false, error: 'invalid request or operation failed' })
+      })
+      .finally(() => {
+        this.active--
+      })
+  }
+
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse, peer: string): Promise<void> {
+    const deny = (status = 401) =>
+      sendJson(res, status, { ok: false, error: 'authorization required or expired' })
+    const response = (data: unknown) => sendJson(res, 200, { ok: true, data })
+    const direct = peer.startsWith('direct:')
+    const listener = direct ? this.direct : this.bridgeKey
+    const envelope = await readBodyJson(req)
+    if (!listener || listener !== (direct ? this.direct : this.bridgeKey) || res.destroyed) return deny()
+    const call = verifyCall(envelope, this.replay)
+    if (!call) return deny()
+    const { args, publicKey } = call
+    const action = args.action
+    this.prune()
+    if (action === 'pair') {
+      const code = direct ? this.directCode : this.pairingCode
+      if (!this.allow('pair:' + peer, 5) || this.pendingAuth.size >= 32) return deny(429)
+      if (code && (typeof args.code !== 'string' || !safeEqual(code, args.code))) return deny()
+      const label = (value: unknown) =>
+        typeof value === 'string'
+          ? value
+              .replace(/[\p{Cc}\p{Cf}]/gu, '')
+              .trim()
+              .slice(0, 80)
+          : ''
+      const requestId = randomBytes(32).toString('base64url')
+      const verificationCode = generateVerificationCode()
+      const expiresAt = new Date(Date.now() + requestLifetime).toISOString()
+      this.pendingAuth.set(requestId, {
+        requestId,
+        verificationCode,
+        expiresAt,
+        peerId: peer,
+        publicKey,
+        clientId: createHash('sha256').update(publicKey).digest('hex'),
+        clientName: label(args.clientName) || 'DSH',
+        clientHost: label(args.clientHost),
+        clientOs: label(args.clientOs),
+        createdAt: new Date().toISOString(),
+        status: 'pending',
+      })
+      return response({ requestId, verificationCode, expiresAt })
+    }
+    // A LAN address can change via DHCP. The signing key stays bound to the
+    // same transport, and tsnet additionally requires the exact stable node ID.
+    const matches = (g: Grant) =>
+      g.publicKey === publicKey && (direct ? g.peerId.startsWith('direct:') : g.peerId === peer)
+    if (action === 'poll' || action === 'withdraw') {
+      // Approval may have been committed just before either plugin restarted.
+      const grant = [...this.grants.values()].find((g) => g.requestId === args.requestId && matches(g))
+      if (grant) {
+        if (action === 'withdraw') {
+          await this.revokeGrant(grant.id)
+          return response({ withdrawn: true })
+        }
+        return response({ status: 'approved', grantId: grant.id, epoch: this.epoch })
       }
-    })
-    req.pipe(upstream)
+      const r = this.pendingAuth.get(String(args.requestId))
+      if (!r) return sendJson(res, 401, { ok: false, code: 'expired' })
+      if (r.publicKey !== publicKey || r.peerId !== peer || r.grantId) return deny()
+      if (action === 'withdraw') {
+        this.pendingAuth.delete(r.requestId)
+        return response({ withdrawn: true })
+      }
+      return response({ status: r.status })
+    }
+    const g = this.grants.get(String(args.grantId))
+    if (!g) return sendJson(res, 401, { ok: false, code: 'revoked' })
+    if (!matches(g)) return deny()
+    // A restarted host has an empty nonce cache. Require a freshly signed
+    // request for this boot before dispatching any privileged operation.
+    if (args.epoch !== this.epoch) return sendJson(res, 409, { ok: false, epoch: this.epoch })
+    if (direct) g.peerId = peer
+    g.lastSeenAt = new Date().toISOString()
+    const finish = (data: unknown) => (this.grants.get(g.id) === g ? response(data) : deny())
+    const sid = typeof args.sessionId === 'string' ? args.sessionId : ''
+    switch (action) {
+      case 'tree':
+        return finish(await this.buildDeviceTree())
+      case 'create':
+        return finish(
+          await this.createLocalSession({
+            workspaceId: typeof args.workspaceId === 'string' ? args.workspaceId : undefined,
+            cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+          }),
+        )
+      case 'events':
+        if (sid) return finish(await this.readSessionDetail(sid))
+        break
+      case 'prompt':
+        if (!sid || typeof args.text !== 'string' || !args.text.trim()) break
+        await this.sendPromptToLocalSession(sid, args.text)
+        return finish({ accepted: true })
+      case 'cancel':
+        if (!sid) break
+        await this.cancelLocalSession(sid)
+        return finish({ cancelled: true })
+      case 'approval': {
+        const entry = this.pendingApprovals.get(String(args.approvalId))
+        if (!entry || (args.decision !== 'allowed-once' && args.decision !== 'rejected')) break
+        this.ctx.logger?.info?.(
+          'Remote approval %s from %s (%s)',
+          args.decision,
+          g.peerId,
+          g.clientId.slice(0, 12),
+        )
+        entry.resolve(args.decision)
+        return finish({ decided: true })
+      }
+      case 'answer': {
+        const entry = this.pendingQuestions.get(String(args.questionId))
+        if (!entry || !args.answers || typeof args.answers !== 'object') break
+        entry.resolve({ answers: args.answers })
+        return finish({ answered: true })
+      }
+      case 'unpair':
+        await this.revokeGrant(g.id)
+        return response({ disconnected: true })
+    }
+    return deny(400)
   }
 
   private async buildDeviceTree(): Promise<RemoteDeviceTree> {
@@ -910,15 +788,16 @@ export class RemoteControlHost {
 
     const sessionController = anyCtx.get?.('sessionController') as
       | {
-          list?: (req: Record<string, never>, signal: AbortSignal) => Promise<{
+          list?: (
+            req: Record<string, never>,
+            signal: AbortSignal,
+          ) => Promise<{
             items: Array<Record<string, unknown>>
           }>
         }
       | undefined
 
-    const archived = new Set<string>(
-      (workspaceRegistry?.archivedSessionIds ?? []).map(String),
-    )
+    const archived = new Set<string>((workspaceRegistry?.archivedSessionIds ?? []).map(String))
 
     let rawSessions: Array<Record<string, unknown>> = []
     if (sessionController?.list) {
@@ -977,7 +856,7 @@ export class RemoteControlHost {
         }
       }
       wsSessions.sort((a, b) => b.updatedAt - a.updatedAt)
-      const fallbackTitle = ws.path ? ws.path.split(/[\\/]/).filter(Boolean).pop() ?? wsId : wsId
+      const fallbackTitle = ws.path ? (ws.path.split(/[\\/]/).filter(Boolean).pop() ?? wsId) : wsId
       projects.push({
         workspaceId: wsId,
         title: (ws.title && ws.title.trim()) || fallbackTitle,
@@ -1019,7 +898,10 @@ export class RemoteControlHost {
       | {
           events?: (req: Record<string, unknown>, signal: AbortSignal) => Promise<Record<string, unknown>>
           state?: (req: Record<string, unknown>, signal: AbortSignal) => Promise<Record<string, unknown>>
-          list?: (req: Record<string, never>, signal: AbortSignal) => Promise<{
+          list?: (
+            req: Record<string, never>,
+            signal: AbortSignal,
+          ) => Promise<{
             items: Array<Record<string, unknown>>
           }>
         }
@@ -1115,9 +997,7 @@ export class RemoteControlHost {
 
     let cwd = params.cwd
     const workspaceId =
-      params.workspaceId && params.workspaceId !== '__unassigned__'
-        ? params.workspaceId
-        : undefined
+      params.workspaceId && params.workspaceId !== '__unassigned__' ? params.workspaceId : undefined
     if (!cwd && workspaceId) {
       const workspaceRegistry = anyCtx.get?.('workspaceRegistry') as
         | { get?: (id: string) => { path?: string } | undefined }

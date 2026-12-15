@@ -32,7 +32,10 @@ export function IncomingAuthOverlay() {
             <span className="dsh-ts-badge dsh-ts-badge-warn">需本机授权</span>
           </div>
           <div className="dsh-ts-card-desc">
-            设备 <strong>{req.clientName}</strong>（{req.clientHost} · {req.clientOs}）正在请求查看并远程控制本机的会话与工具审批。
+            设备 <strong>{req.clientName}</strong>（{req.clientHost} · {req.clientOs}
+            ）请求控制全部会话与工具审批，授权永久有效，可随时撤销。请核对连接来源和两端核对码。
+            <br />
+            来源 <code>{req.peerId}</code>
           </div>
           <div className="dsh-ts-row">
             <span className="dsh-ts-label">核对码：</span>

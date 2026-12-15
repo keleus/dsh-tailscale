@@ -28,27 +28,12 @@ function formatBackendState(state: string, t: TailscaleSettingsProps['t']): { la
   }
 }
 
-function maskPairingCode(code: string): string {
-  if (!code) return ''
-  if (code.length <= 4) return '••••'
-  return `••••${code.slice(-4)}`
-}
-
 function generateRandomPairingCode(): string {
-  const bytes = new Uint8Array(6)
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes)
-  } else {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
-  }
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase()
-  return `${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}`
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-class PanelErrorBoundary extends Component<
-  { children: ReactNode },
-  { error: Error | null }
-> {
+class PanelErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   override state: { error: Error | null } = { error: null }
 
   static getDerivedStateFromError(error: Error): { error: Error } {
@@ -63,11 +48,7 @@ class PanelErrorBoundary extends Component<
             <strong>Tailscale P2P UI Error:</strong> {this.state.error.message}
           </div>
           <div>
-            <button
-              type="button"
-              className="dsh-ts-btn"
-              onClick={() => this.setState({ error: null })}
-            >
+            <button type="button" className="dsh-ts-btn" onClick={() => this.setState({ error: null })}>
               Retry
             </button>
           </div>
@@ -106,13 +87,14 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
   const [connMode, setConnMode] = useState<ConnectionMode>('direct')
   const [connName, setConnName] = useState('')
   const [connUrl, setConnUrl] = useState('')
-  const [connPairingCode, setConnPairingCode] = useState('')
-  const [revealedCodes, setRevealedCodes] = useState<Record<string, boolean>>({})
+  const [codes, setCodes] = useState<Record<string, string>>({})
+  const [directCode, setDirectCode] = useState('')
   const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>({})
   const [testingConnId, setTestingConnId] = useState<string | null>(null)
 
   // Quick tsnet connect & peer ping state
   const [manualTarget, setManualTarget] = useState('')
+  const [manualCode, setManualCode] = useState('')
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [pingResults, setPingResults] = useState<Record<string, PingResult>>({})
   const [pingingTarget, setPingingTarget] = useState<string | null>(null)
@@ -127,7 +109,6 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
         setHostname(next.config.hostname)
         setControlUrl(next.config.controlUrl)
         setPreferHttps(next.config.preferHttps)
-        setServerPairingCode(next.config.serverPairingCode)
       }
       setError(null)
     } catch (err) {
@@ -170,10 +151,10 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
         authKey: authKey.trim() || undefined,
       })
       setSnapshot(next)
-      setAuthKey('')
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
+      setAuthKey('')
       setBusy(false)
     }
   }, [hostname, controlUrl, authKey])
@@ -185,6 +166,8 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
       const next = await tailscaleApi.logout()
       setSnapshot(next)
       setPingResults({})
+      setServerPairingCode('')
+      void refreshRcState()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -203,6 +186,8 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
         preferHttps,
         pairingCode: serverPairingCode.trim(),
       })
+      if (!enabled) setServerPairingCode('')
+      void refreshRcState()
       setSnapshot(next)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -217,31 +202,18 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
     try {
       const latest = await tailscaleApi.getStatus()
       setSnapshot(latest)
-      const certsReady =
-        latest.status.self?.httpsCertsEnabled === true ||
-        (latest.status.self?.certDomains?.length ?? 0) > 0
-      // If currently exposed over plain HTTP fallback and HTTPS certs just became available, upgrade to :443 immediately
-      if (certsReady && latest.status.expose.active && !latest.status.expose.httpsEnabled) {
-        const upgraded = await tailscaleApi.expose({
-          enabled: true,
-          preferHttps: true,
-          pairingCode: serverPairingCode.trim(),
-        })
-        setSnapshot(upgraded)
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
     }
-  }, [serverPairingCode])
+  }, [])
 
   const openNewConnectionForm = useCallback(() => {
     setEditingConnId(null)
     setConnMode('direct')
     setConnName('')
     setConnUrl('')
-    setConnPairingCode('')
     setShowConnForm(true)
   }, [])
 
@@ -250,7 +222,6 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
     setConnMode(conn.mode)
     setConnName(conn.name)
     setConnUrl(conn.targetUrl)
-    setConnPairingCode(conn.pairingCode)
     setShowConnForm(true)
   }, [])
 
@@ -263,7 +234,6 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
         name: connName.trim(),
         mode: connMode,
         targetUrl: connUrl.trim(),
-        pairingCode: connPairingCode.trim(),
       })
       setSnapshot(res.snapshot)
       setShowConnForm(false)
@@ -273,7 +243,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
     } finally {
       setBusy(false)
     }
-  }, [editingConnId, connName, connMode, connUrl, connPairingCode])
+  }, [editingConnId, connName, connMode, connUrl])
 
   const handleDeleteConnection = useCallback(async (id: string) => {
     setBusy(true)
@@ -308,14 +278,13 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
     }
   }, [])
 
-  const openExternalUrl = useCallback(async (url: string, preOpened?: Window | null) => {
+  const openExternalUrl = useCallback(async (url: string) => {
     const trimmed = url.trim()
-    if (!trimmed) return
+    if (!trimmed.startsWith('https://')) return
     const isDesktop = 'dshDesktop' in globalThis
 
     // Inside DSH Desktop (Electron), always ask the Host to launch the OS default browser.
     if (isDesktop) {
-      if (preOpened && !preOpened.closed) preOpened.close()
       try {
         await tailscaleApi.openUrl(trimmed)
       } catch (err) {
@@ -324,63 +293,8 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
       return
     }
 
-    // In regular Web browsers, reuse a synchronously pre-opened window if available,
-    // otherwise open a new tab directly and fall back to Host opener if blocked.
-    if (preOpened && !preOpened.closed) {
-      preOpened.location.href = trimmed
-      return
-    }
-    const opened = window.open(trimmed, '_blank', 'noopener,noreferrer')
-    if (opened !== null) return
-
-    try {
-      await tailscaleApi.openUrl(trimmed)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
+    window.open(trimmed, '_blank', 'noopener,noreferrer')
   }, [])
-
-  const handleOpenSavedConnection = useCallback(
-    async (conn: SavedConnection) => {
-      setBusy(true)
-      setError(null)
-      const isDesktop = 'dshDesktop' in globalThis
-      // Pre-open blank tab synchronously on user click in regular web browsers to avoid popup blockers
-      const preOpened = !isDesktop ? window.open('about:blank', '_blank') : null
-      try {
-        const res = await tailscaleApi.openSavedConnection(conn.id)
-        setSnapshot(res.snapshot)
-        await openExternalUrl(res.launchUrl, preOpened)
-      } catch (err) {
-        if (preOpened && !preOpened.closed) preOpened.close()
-        setError(err instanceof Error ? err.message : String(err))
-      } finally {
-        setBusy(false)
-      }
-    },
-    [openExternalUrl],
-  )
-
-  const handleConnect = useCallback(
-    async (targetUrl: string) => {
-      const trimmed = targetUrl.trim()
-      if (!trimmed) return
-      setBusy(true)
-      setError(null)
-      try {
-        const res = await tailscaleApi.connect({ targetUrl: trimmed })
-        setSnapshot(res.snapshot)
-        if (trimmed === manualTarget.trim()) {
-          setManualTarget('')
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err))
-      } finally {
-        setBusy(false)
-      }
-    },
-    [manualTarget],
-  )
 
   const handleRequestRemoteControl = useCallback(
     async (params: { name: string; mode: ConnectionMode; targetUrl: string; pairingCode?: string }) => {
@@ -388,6 +302,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
       setError(null)
       try {
         const res = await tailscaleApi.connectRemoteDevice(params)
+        setCodes((prev) => ({ ...prev, [params.targetUrl]: '' }))
         setRcSnapshot(res.state)
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
@@ -441,8 +356,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
     setBusy(true)
     setError(null)
     try {
-      const next = await tailscaleApi.disconnect(id)
-      setSnapshot(next)
+      setRcSnapshot(await tailscaleApi.disconnectRemoteDevice(id))
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -484,7 +398,6 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
     'https://login.tailscale.com/admin/dns'
   const showHttpsGuide = isRunning && !httpsCertsReady
   const savedConnections = Array.isArray(snapshot?.savedConnections) ? snapshot.savedConnections : []
-  const activeTunnels = Array.isArray(status?.tunnels) ? status.tunnels : []
   const peers = Array.isArray(status?.peers) ? status.peers : []
   const dshPeers = peers.filter((p) => p.isDshCandidate)
   const hiddenOtherPeersCount = peers.length - dshPeers.length
@@ -575,9 +488,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                   className="dsh-ts-input"
                   value={connUrl}
                   placeholder={
-                    connMode === 'direct'
-                      ? t('connUrlPlaceholderDirect')
-                      : t('connUrlPlaceholderTsnet')
+                    connMode === 'direct' ? t('connUrlPlaceholderDirect') : t('connUrlPlaceholderTsnet')
                   }
                   onChange={(e) => setConnUrl(e.target.value)}
                 />
@@ -585,33 +496,10 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             </div>
 
             <div className="dsh-ts-row">
-              <label className="dsh-ts-field">
-                <span className="dsh-ts-label">{t('connPairingCodeLabel')}</span>
-                <input
-                  type="text"
-                  className="dsh-ts-input"
-                  value={connPairingCode}
-                  placeholder={t('connPairingCodePlaceholder')}
-                  onChange={(e) => setConnPairingCode(e.target.value)}
-                />
-                <span className="dsh-ts-hint">
-                  {connMode === 'direct'
-                    ? t('connPairingCodeRequiredHint')
-                    : t('connPairingCodeOptionalHint')}
-                </span>
-              </label>
-            </div>
-
-            <div className="dsh-ts-row">
               <button
                 type="button"
                 className="dsh-ts-btn dsh-ts-btn-primary"
-                disabled={
-                  busy ||
-                  !connName.trim() ||
-                  !connUrl.trim() ||
-                  (connMode === 'direct' && !connPairingCode.trim())
-                }
+                disabled={busy || !connName.trim() || !connUrl.trim()}
                 onClick={() => void handleSaveConnection()}
               >
                 {t('saveConnectionButton')}
@@ -636,9 +524,11 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
         ) : (
           <div className="dsh-ts-list">
             {savedConnections.map((conn) => {
-              const revealed = Boolean(revealedCodes[conn.id])
               const probe = testResults[conn.id]
               const isHttps = conn.targetUrl.startsWith('https://')
+              const paired = rc?.remoteDevices.some(
+                (d) => d.hasGrant && d.mode === conn.mode && d.targetUrl === conn.targetUrl,
+              )
               const canOpen = conn.mode === 'direct' || isRunning
               return (
                 <div key={conn.id} className="dsh-ts-list-item">
@@ -655,9 +545,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                         {conn.mode === 'direct' ? t('modeBadgeDirect') : t('modeBadgeTsnet')}
                       </span>
                       {!isHttps && (
-                        <span className="dsh-ts-badge dsh-ts-badge-warn">
-                          {t('httpPlainWarning')}
-                        </span>
+                        <span className="dsh-ts-badge dsh-ts-badge-warn">{t('httpPlainWarning')}</span>
                       )}
                       {probe && (
                         <span
@@ -676,33 +564,15 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                     <div className="dsh-ts-item-sub">
                       <code className="dsh-ts-code">{conn.targetUrl}</code>
                     </div>
-                    {conn.pairingCode && (
-                      <div className="dsh-ts-row">
-                        <span className="dsh-ts-hint">
-                          {t('pairingCodeSaved')}:{' '}
-                          <code className="dsh-ts-code">
-                            {revealed ? conn.pairingCode : maskPairingCode(conn.pairingCode)}
-                          </code>
-                        </span>
-                        <button
-                          type="button"
-                          className="dsh-ts-btn"
-                          style={{ height: 24, padding: '0 8px' }}
-                          onClick={() =>
-                            setRevealedCodes((prev) => ({ ...prev, [conn.id]: !prev[conn.id] }))
-                          }
-                        >
-                          {revealed ? t('hideCode') : t('showCode')}
-                        </button>
-                        <button
-                          type="button"
-                          className="dsh-ts-btn"
-                          style={{ height: 24, padding: '0 8px' }}
-                          onClick={() => void copyText(`code-${conn.id}`, conn.pairingCode)}
-                        >
-                          {copiedKey === `code-${conn.id}` ? t('copied') : t('copyCode')}
-                        </button>
-                      </div>
+                    {!paired && (
+                      <input
+                        className="dsh-ts-input"
+                        type="password"
+                        autoComplete="off"
+                        placeholder={conn.mode === 'direct' ? '配对码（必填）' : '配对码（如有）'}
+                        value={codes[conn.targetUrl] ?? ''}
+                        onChange={(e) => setCodes({ ...codes, [conn.targetUrl]: e.target.value })}
+                      />
                     )}
                     {probe?.error && <div className="dsh-ts-error">{probe.error}</div>}
                   </div>
@@ -720,25 +590,21 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                     <button
                       type="button"
                       className="dsh-ts-btn dsh-ts-btn-primary"
-                      disabled={busy || !canOpen}
+                      disabled={
+                        busy ||
+                        !canOpen ||
+                        (!paired && conn.mode === 'direct' && !codes[conn.targetUrl]?.trim())
+                      }
                       onClick={() =>
                         void handleRequestRemoteControl({
                           name: conn.name,
                           mode: conn.mode,
                           targetUrl: conn.targetUrl,
-                          pairingCode: conn.pairingCode || undefined,
+                          pairingCode: codes[conn.targetUrl],
                         })
                       }
                     >
-                      申请远程控制
-                    </button>
-                    <button
-                      type="button"
-                      className="dsh-ts-btn"
-                      disabled={busy || !canOpen}
-                      onClick={() => void handleOpenSavedConnection(conn)}
-                    >
-                      {t('openConnectionButton')}
+                      {paired ? '连接' : '申请远程控制'}
                     </button>
                     <button
                       type="button"
@@ -806,11 +672,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             </div>
 
             <div>
-              <button
-                type="button"
-                className="dsh-ts-btn"
-                onClick={() => setShowAdvanced((v) => !v)}
-              >
+              <button type="button" className="dsh-ts-btn" onClick={() => setShowAdvanced((v) => !v)}>
                 {showAdvanced ? '▾ ' : '▸ '}
                 {t('advancedToggle')}
               </button>
@@ -854,7 +716,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
           </>
         )}
 
-        {status?.authUrl && !isRunning && (
+        {status?.authUrl?.startsWith('https://') && !isRunning && (
           <div className="dsh-ts-auth-box">
             <strong>{t('authReadyTitle')}</strong>
             <div className="dsh-ts-card-desc">{t('authReadyDesc')}</div>
@@ -910,9 +772,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             <div className="dsh-ts-badges">
               <span
                 className={
-                  httpsCertsReady
-                    ? 'dsh-ts-badge dsh-ts-badge-ok'
-                    : 'dsh-ts-badge dsh-ts-badge-warn'
+                  httpsCertsReady ? 'dsh-ts-badge dsh-ts-badge-ok' : 'dsh-ts-badge dsh-ts-badge-warn'
                 }
               >
                 {httpsCertsReady ? t('httpsCertReady') : t('httpsCertMissing')}
@@ -954,9 +814,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                 disabled={busy}
                 onClick={() => void handleRecheckHttps()}
               >
-                {status?.expose.active && !status.expose.httpsEnabled
-                  ? t('httpsGuideUpgrade')
-                  : t('httpsGuideRecheck')}
+                {t('httpsGuideRecheck')}
               </button>
             </div>
           </div>
@@ -975,11 +833,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             className={
               status?.expose.active ? 'dsh-ts-btn dsh-ts-btn-danger' : 'dsh-ts-btn dsh-ts-btn-primary'
             }
-            disabled={
-              busy ||
-              !isRunning ||
-              (!status?.expose.active && !snapshot?.remoteControlOrigin && !snapshot?.localDshOrigin)
-            }
+            disabled={busy || !isRunning || (!status?.expose.active && !snapshot?.remoteControlOrigin)}
             onClick={() => void handleToggleExpose()}
           >
             {status?.expose.active ? t('exposeStop') : t('exposeStart')}
@@ -1000,7 +854,8 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
           <label className="dsh-ts-field">
             <span className="dsh-ts-label">{t('serverPairingCodeLabel')}</span>
             <input
-              type="text"
+              type="password"
+              autoComplete="off"
               className="dsh-ts-input"
               value={serverPairingCode}
               disabled={status?.expose.active}
@@ -1030,15 +885,48 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
           )}
         </div>
 
-        {snapshot?.localDshOrigin || snapshot?.remoteControlOrigin ? (
-          <div className="dsh-ts-item-sub">
-            {t('localTargetLabel')}:{' '}
-            <code className="dsh-ts-code">
-              {snapshot.localDshOrigin ?? `${snapshot.remoteControlOrigin} (远程控制服务)`}
-            </code>
+        {snapshot?.config.directOrigin && (
+          <div className="dsh-ts-row">
+            <span>局域网 HTTPS · {snapshot.config.directOrigin}</span>
+            <input
+              className="dsh-ts-input"
+              autoComplete="off"
+              type="password"
+              value={directCode}
+              disabled={snapshot.config.directActive}
+              placeholder="独立配对码（至少 16 位）"
+              onChange={(e) => setDirectCode(e.target.value)}
+            />
+            {directCode && (
+              <button type="button" className="dsh-ts-btn" onClick={() => void copyText('direct-code', directCode)}>
+                {copiedKey === 'direct-code' ? '已复制' : '复制配对码'}
+              </button>
+            )}
+            {!snapshot.config.directActive && (
+              <button type="button" className="dsh-ts-btn" onClick={() => setDirectCode(generateRandomPairingCode())}>
+                生成配对码
+              </button>
+            )}
+            <button
+              type="button"
+              className="dsh-ts-btn"
+              disabled={busy || (!snapshot.config.directActive && directCode.trim().length < 16)}
+              onClick={async () => {
+                setBusy(true)
+                try {
+                  const next = await tailscaleApi.direct(!snapshot.config.directActive, directCode)
+                  if (!next.config.directActive) setDirectCode('')
+                  setSnapshot(next)
+                } catch (err) {
+                  setError(String(err))
+                } finally {
+                  setBusy(false)
+                }
+              }}
+            >
+              {snapshot.config.directActive ? '关闭局域网远控' : '开启局域网远控'}
+            </button>
           </div>
-        ) : (
-          <div className="dsh-ts-notice">{t('localTargetUnavailable')}</div>
         )}
 
         {/* Incoming Remote Control Requests & Authorized Controllers on THIS machine */}
@@ -1050,7 +938,8 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                   <div>
                     <strong>待审批远程控制请求：{req.clientName}</strong>
                     <div className="dsh-ts-hint">
-                      {req.clientHost} · {req.clientOs} · 核对码 <code>{req.verificationCode}</code>
+                      {req.peerId} · {req.clientHost} · {req.clientOs} ·
+                      仅在两端核对码一致时允许全部会话及工具审批 · 核对码 <code>{req.verificationCode}</code>
                     </div>
                   </div>
                   <div className="dsh-ts-row">
@@ -1091,7 +980,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                       <span className="dsh-ts-badge dsh-ts-badge-ok">已授权</span>
                     </div>
                     <div className="dsh-ts-item-sub">
-                      {g.clientHost} · {g.clientOs}
+                      {g.peerId} · {g.clientHost} · {g.clientOs} · 永久有效，可随时撤销
                     </div>
                   </div>
                   <button
@@ -1131,7 +1020,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                   disabled={busy}
                   onClick={() => void handleRecheckHttps()}
                 >
-                  {t('httpsGuideUpgrade')}
+                  {t('httpsGuideRecheck')}
                 </button>
               </div>
             )}
@@ -1174,71 +1063,43 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             onChange={(e) => setManualTarget(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && manualTarget.trim()) {
-                void handleConnect(manualTarget)
+                const target = manualTarget.trim()
+                const code = manualCode.trim() || undefined
+                void handleRequestRemoteControl({
+                  name: target,
+                  targetUrl: target,
+                  mode: 'tsnet',
+                  pairingCode: code,
+                }).then(() => setManualCode(''))
               }
             }}
+          />
+          <input
+            type="password"
+            autoComplete="off"
+            className="dsh-ts-input"
+            placeholder="配对码（如有）"
+            id="dsh-ts-manual-pair"
+            value={manualCode}
+            onChange={(e) => setManualCode(e.target.value)}
           />
           <button
             type="button"
             className="dsh-ts-btn dsh-ts-btn-primary"
             disabled={!isRunning || busy || !manualTarget.trim()}
-            onClick={() => void handleConnect(manualTarget)}
+            onClick={() => {
+              const target = manualTarget.trim()
+              const code = manualCode.trim() || undefined
+              void handleRequestRemoteControl({
+                name: target,
+                targetUrl: target,
+                mode: 'tsnet',
+                pairingCode: code,
+              }).then(() => setManualCode(''))
+            }}
           >
             {t('connectButton')}
           </button>
-        </div>
-
-        <div>
-          <div className="dsh-ts-label" style={{ marginBottom: 6 }}>
-            {t('activeTunnelsTitle')}
-          </div>
-          {!activeTunnels.length ? (
-            <div className="dsh-ts-card-desc">{t('noTunnels')}</div>
-          ) : (
-            <div className="dsh-ts-list">
-              {activeTunnels.map((tun) => (
-                <div key={tun.id} className="dsh-ts-list-item">
-                  <div className="dsh-ts-item-main">
-                    <div className="dsh-ts-item-title">
-                      <code className="dsh-ts-code">{tun.localUrl}</code>
-                      <span>→</span>
-                      <span>{tun.targetUrl}</span>
-                    </div>
-                    {tun.lastError && <div className="dsh-ts-error">{tun.lastError}</div>}
-                  </div>
-                  <div className="dsh-ts-row">
-                    <a
-                      className="dsh-ts-btn dsh-ts-btn-primary"
-                      href={tun.localUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={(e) => {
-                        e.preventDefault()
-                        void openExternalUrl(tun.localUrl)
-                      }}
-                    >
-                      {t('openRemote')}
-                    </a>
-                    <button
-                      type="button"
-                      className="dsh-ts-btn"
-                      onClick={() => void copyText(tun.id, tun.localUrl)}
-                    >
-                      {copiedKey === tun.id ? t('copied') : t('copyUrl')}
-                    </button>
-                    <button
-                      type="button"
-                      className="dsh-ts-btn dsh-ts-btn-danger"
-                      disabled={busy}
-                      onClick={() => void handleDisconnect(tun.id)}
-                    >
-                      {t('disconnectButton')}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
         </div>
 
         {isRunning && (
@@ -1254,9 +1115,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                   style={{ height: 24, padding: '0 8px' }}
                   onClick={() => setShowAllPeers((v) => !v)}
                 >
-                  {showAllPeers
-                    ? t('showDshOnly')
-                    : `${t('showAllPeers')} (${peers.length})`}
+                  {showAllPeers ? t('showDshOnly') : `${t('showAllPeers')} (${peers.length})`}
                 </button>
               )}
             </div>
@@ -1272,6 +1131,9 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                 {visiblePeers.map((peer) => {
                   const ping = pingResults[peer.id]
                   const connectUrl = peer.httpsUrl || peer.httpUrl || ''
+                  const paired = rc?.remoteDevices.some(
+                    (d) => d.hasGrant && d.mode === 'tsnet' && d.targetUrl === connectUrl,
+                  )
                   const peerIp = peer.tailscaleIPs?.[0] ?? ''
                   return (
                     <div key={peer.id} className="dsh-ts-list-item">
@@ -1279,15 +1141,9 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                         <div className="dsh-ts-item-title">
                           <span>{peer.hostname}</span>
                           {peer.isDshCandidate && (
-                            <span className="dsh-ts-badge dsh-ts-badge-accent">
-                              {t('peerDshTag')}
-                            </span>
+                            <span className="dsh-ts-badge dsh-ts-badge-accent">{t('peerDshTag')}</span>
                           )}
-                          <span
-                            className={
-                              peer.online ? 'dsh-ts-badge dsh-ts-badge-ok' : 'dsh-ts-badge'
-                            }
-                          >
+                          <span className={peer.online ? 'dsh-ts-badge dsh-ts-badge-ok' : 'dsh-ts-badge'}>
                             <span className="dsh-ts-dot" />
                             {peer.online ? t('peerOnline') : t('peerOffline')}
                           </span>
@@ -1335,16 +1191,20 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                                 })
                               }
                             >
-                              申请远程控制
+                              {paired ? '连接' : '申请远程控制'}
                             </button>
-                            <button
-                              type="button"
-                              className="dsh-ts-btn"
-                              disabled={busy || !peer.online}
-                              onClick={() => void handleConnect(connectUrl)}
-                            >
-                              {t('connectButton')}
-                            </button>
+                            {!paired && (
+                              <button
+                                type="button"
+                                className="dsh-ts-btn"
+                                onClick={() => {
+                                  setManualTarget(connectUrl)
+                                  document.getElementById('dsh-ts-manual-pair')?.focus()
+                                }}
+                              >
+                                填写配对码
+                              </button>
+                            )}
                           </>
                         )}
                       </div>
@@ -1357,66 +1217,96 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
         )}
       </section>
 
-        {(rc?.remoteDevices.length ?? 0) > 0 && (
-          <div>
-            <div className="dsh-ts-card-header" style={{ marginBottom: 6 }}>
-              <span className="dsh-ts-label">
-                已接入的远程控制设备 ({rc!.remoteDevices.length})
-              </span>
-              <button type="button" className="dsh-ts-btn" style={{ height: 24 }} onClick={() => void refreshRcState()}>
-                刷新列表
-              </button>
-            </div>
-            <div className="dsh-ts-list">
-              {rc!.remoteDevices.map((dev) => (
-                <div key={dev.id} className="dsh-ts-list-item">
-                  <div className="dsh-ts-item-main">
-                    <div className="dsh-ts-item-title">
-                      <span>{dev.name}</span>
-                      <span
-                        className={
-                          dev.status === 'connected'
-                            ? 'dsh-ts-badge dsh-ts-badge-ok'
-                            : dev.status === 'pending-approval'
-                              ? 'dsh-ts-badge dsh-ts-badge-warn'
-                              : 'dsh-ts-badge'
-                        }
-                      >
-                        {dev.status === 'connected'
-                          ? '已授权控制'
+      {(rc?.remoteDevices.length ?? 0) > 0 && (
+        <div>
+          <div className="dsh-ts-card-header" style={{ marginBottom: 6 }}>
+            <span className="dsh-ts-label">已接入的远程控制设备 ({rc!.remoteDevices.length})</span>
+            <button
+              type="button"
+              className="dsh-ts-btn"
+              style={{ height: 24 }}
+              onClick={() => void refreshRcState()}
+            >
+              刷新列表
+            </button>
+          </div>
+          <div className="dsh-ts-list">
+            {rc!.remoteDevices.map((dev) => (
+              <div key={dev.id} className="dsh-ts-list-item">
+                <div className="dsh-ts-item-main">
+                  <div className="dsh-ts-item-title">
+                    <span>{dev.name}</span>
+                    <span
+                      className={
+                        dev.status === 'connected'
+                          ? 'dsh-ts-badge dsh-ts-badge-ok'
                           : dev.status === 'pending-approval'
-                            ? `等待审批 (${dev.verificationCode ?? ''})`
-                            : dev.status}
-                      </span>
-                    </div>
-                    <div className="dsh-ts-item-sub">
-                      {dev.targetUrl} · {dev.os}
-                    </div>
-                  </div>
-                  <div className="dsh-ts-row">
-                    <button
-                      type="button"
-                      className="dsh-ts-btn dsh-ts-btn-danger"
-                      disabled={busy}
-                      onClick={() => void handleRemoveRemoteDevice(dev.id)}
+                            ? 'dsh-ts-badge dsh-ts-badge-warn'
+                            : 'dsh-ts-badge'
+                      }
                     >
-                      移除
-                    </button>
+                      {dev.status === 'connected'
+                        ? '已授权控制'
+                        : dev.status === 'pending-approval'
+                          ? `等待审批 (${dev.verificationCode ?? ''})`
+                          : dev.hasGrant
+                            ? dev.reconnecting
+                              ? '正在重连'
+                              : '已断开，保留配对'
+                            : dev.status}
+                    </span>
+                  </div>
+                  <div className="dsh-ts-item-sub">
+                    {dev.targetUrl} · {dev.os}
                   </div>
                 </div>
-              ))}
-            </div>
+                <div className="dsh-ts-row">
+                  {dev.hasGrant && dev.status === 'disconnected' && !dev.reconnecting ? (
+                    <button
+                      type="button"
+                      className="dsh-ts-btn"
+                      disabled={busy}
+                      onClick={() =>
+                        void handleRequestRemoteControl({
+                          name: dev.name,
+                          mode: dev.mode,
+                          targetUrl: dev.targetUrl,
+                        })
+                      }
+                    >
+                      重新连接
+                    </button>
+                  ) : (
+                    (dev.hasGrant || dev.status === 'pending-approval') && (
+                      <button
+                        type="button"
+                        className="dsh-ts-btn"
+                        disabled={busy}
+                        onClick={() => void handleDisconnect(dev.id)}
+                      >
+                        {dev.hasGrant ? '断开（保留配对）' : '撤回申请'}
+                      </button>
+                    )
+                  )}
+                  <button
+                    type="button"
+                    className="dsh-ts-btn dsh-ts-btn-danger"
+                    disabled={busy}
+                    onClick={() => void handleRemoveRemoteDevice(dev.id)}
+                  >
+                    {dev.hasGrant ? '解除配对' : '移除'}
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
-        )}
+        </div>
+      )}
 
-        {/* Collapsible Sidecar Logs */}
+      {/* Collapsible Sidecar Logs */}
       <section className="dsh-ts-card">
         <div className="dsh-ts-card-header">
-          <button
-            type="button"
-            className="dsh-ts-btn"
-            onClick={() => setShowLogs((v) => !v)}
-          >
+          <button type="button" className="dsh-ts-btn" onClick={() => setShowLogs((v) => !v)}>
             {showLogs ? '▾ ' : '▸ '}
             {t('logsToggle')} ({recentLogs.length})
           </button>
@@ -1425,9 +1315,7 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
           <div className="dsh-ts-logs">
             {!recentLogs.length
               ? t('noLogs')
-              : recentLogs
-                  .map((l) => `[${l.timestamp}] [${l.level.toUpperCase()}] ${l.message}`)
-                  .join('\n')}
+              : recentLogs.map((l) => `[${l.timestamp}] [${l.level.toUpperCase()}] ${l.message}`).join('\n')}
           </div>
         )}
       </section>

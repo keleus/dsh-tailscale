@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 )
+
+var calls sync.Map
 
 func main() {
 	var (
@@ -70,7 +73,20 @@ func main() {
 				return
 			}
 
-			go handleRequest(ctx, node, writer, req)
+			// Serialize lifecycle commands. Register cancellation before launching network I/O.
+			if req.Method == "remoteCall" {
+				callCtx, cancel := context.WithCancel(ctx)
+				calls.Store(req.ID, cancel)
+				go func(req Request) {
+					defer calls.Delete(req.ID)
+					defer cancel()
+					handleRequest(callCtx, node, writer, req)
+				}(req)
+			} else if req.Method == "status" || req.Method == "ping" {
+				go handleRequest(ctx, node, writer, req)
+			} else {
+				handleRequest(ctx, node, writer, req)
+			}
 		}
 	}
 }
@@ -124,31 +140,26 @@ func handleRequest(ctx context.Context, node *EmbeddedNode, writer *JSONWriter, 
 		}
 		writer.SendResponse(Response{ID: req.ID, OK: true, Result: res})
 
-	case "connect":
-		var params ConnectParams
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			writer.SendResponse(Response{ID: req.ID, OK: false, Error: fmt.Sprintf("invalid connect params: %v", err)})
+	case "remoteCall":
+		var params RemoteCall
+		if json.Unmarshal(req.Params, &params) != nil {
+			writer.SendResponse(Response{ID: req.ID, Error: "invalid call"})
 			return
 		}
-		res, err := node.Connect(ctx, params)
+		result, err := node.remoteCall(ctx, params)
 		if err != nil {
-			writer.SendResponse(Response{ID: req.ID, OK: false, Error: err.Error()})
+			writer.SendResponse(Response{ID: req.ID, Error: err.Error()})
 			return
 		}
-		writer.SendResponse(Response{ID: req.ID, OK: true, Result: res})
-
-	case "disconnect":
-		var params DisconnectParams
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			writer.SendResponse(Response{ID: req.ID, OK: false, Error: fmt.Sprintf("invalid disconnect params: %v", err)})
-			return
+		writer.SendResponse(Response{ID: req.ID, OK: true, Result: result})
+	case "cancel":
+		var callID string
+		if json.Unmarshal(req.Params, &callID) == nil {
+			if fn, ok := calls.Load(callID); ok {
+				fn.(context.CancelFunc)()
+			}
 		}
-		if err := node.Disconnect(params.ID); err != nil {
-			writer.SendResponse(Response{ID: req.ID, OK: false, Error: err.Error()})
-			return
-		}
-		writer.SendResponse(Response{ID: req.ID, OK: true, Result: map[string]any{"disconnected": params.ID}})
-
+		writer.SendResponse(Response{ID: req.ID, OK: true})
 	case "ping":
 		var params PingParams
 		if err := json.Unmarshal(req.Params, &params); err != nil {

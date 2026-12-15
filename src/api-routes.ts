@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { TailscaleService } from './index.js'
-import type { ConnectParams, LoginParams, SaveConnectionInput } from './types.js'
+import type { LoginParams, SaveConnectionInput } from './types.js'
 
 const NO_STORE_HEADERS = {
   'cache-control': 'no-store',
@@ -21,7 +21,10 @@ function errorResponse(error: unknown, status = 400): Response {
 }
 
 async function readJsonBody<T extends Record<string, unknown>>(request: Request): Promise<T> {
+  if (request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json')
+    throw new Error('Expected JSON')
   const text = await request.text()
+  if (text.length > 262144) throw new Error('Request too large')
   if (!text.trim()) return {} as T
   try {
     const parsed: unknown = JSON.parse(text)
@@ -95,7 +98,10 @@ export function registerTailscaleRoutes(ctx: Context, service: TailscaleService)
       preferHttps?: boolean
       pairingCode?: string
     }>(request)
-    const enabled = body.enabled !== false
+    if (typeof body.enabled !== 'boolean') throw new Error('Explicit exposure state required')
+    if (body.pairingCode !== undefined && typeof body.pairingCode !== 'string')
+      throw new Error('Invalid pairing code')
+    const enabled = body.enabled
     if (enabled) {
       const snapshot = await service.expose({
         targetUrl: typeof body.targetUrl === 'string' ? body.targetUrl : undefined,
@@ -108,27 +114,14 @@ export function registerTailscaleRoutes(ctx: Context, service: TailscaleService)
     return jsonResponse({ ok: true, data: snapshot })
   })
 
-  addRoute('/api/tailscale/connect', ['POST'], async (request) => {
-    const body = await readJsonBody<{
-      id?: string
-      targetUrl?: string
-      localPort?: number
-      insecureSkipVerify?: boolean
-      pairingCode?: string
-    }>(request)
-    if (typeof body.targetUrl !== 'string' || !body.targetUrl.trim()) {
-      return errorResponse('targetUrl is required', 400)
-    }
-    const params: ConnectParams = {
-      id: typeof body.id === 'string' ? body.id : undefined,
-      targetUrl: body.targetUrl.trim(),
-      localPort: typeof body.localPort === 'number' ? body.localPort : undefined,
-      insecureSkipVerify:
-        typeof body.insecureSkipVerify === 'boolean' ? body.insecureSkipVerify : undefined,
-      pairingCode: typeof body.pairingCode === 'string' ? body.pairingCode : undefined,
-    }
-    const result = await service.connect(params)
-    return jsonResponse({ ok: true, data: result })
+  addRoute('/api/tailscale/direct', ['POST'], async (request) => {
+    const body = await readJsonBody<{ enabled?: boolean; pairingCode?: string }>(request)
+    if (typeof body.enabled !== 'boolean') throw new Error('Explicit direct listener state required')
+    const snapshot = await service.directListener(
+      body.enabled,
+      typeof body.pairingCode === 'string' ? body.pairingCode : '',
+    )
+    return jsonResponse({ ok: true, data: snapshot })
   })
 
   addRoute('/api/tailscale/connections/save', ['POST'], async (request) => {
@@ -147,15 +140,13 @@ export function registerTailscaleRoutes(ctx: Context, service: TailscaleService)
     if (typeof body.targetUrl !== 'string' || !body.targetUrl.trim()) {
       return errorResponse('targetUrl is required', 400)
     }
+    if (body.insecureSkipVerify || body.localPort || body.pairingCode)
+      throw new Error('Save the address only. Enter the code when pairing.')
     const input: SaveConnectionInput = {
       id: typeof body.id === 'string' ? body.id : undefined,
       name: body.name,
       mode: body.mode === 'tsnet' ? 'tsnet' : 'direct',
       targetUrl: body.targetUrl,
-      pairingCode: typeof body.pairingCode === 'string' ? body.pairingCode : '',
-      localPort: typeof body.localPort === 'number' ? body.localPort : undefined,
-      insecureSkipVerify:
-        typeof body.insecureSkipVerify === 'boolean' ? body.insecureSkipVerify : undefined,
     }
     const result = await service.saveConnection(input)
     return jsonResponse({ ok: true, data: result })
@@ -182,24 +173,6 @@ export function registerTailscaleRoutes(ctx: Context, service: TailscaleService)
       pairingCode: typeof body.pairingCode === 'string' ? body.pairingCode : undefined,
     })
     return jsonResponse({ ok: true, data: result })
-  })
-
-  addRoute('/api/tailscale/connections/open', ['POST'], async (request) => {
-    const body = await readJsonBody<{ id?: string }>(request)
-    if (typeof body.id !== 'string' || !body.id.trim()) {
-      return errorResponse('id is required', 400)
-    }
-    const result = await service.openSavedConnection(body.id.trim())
-    return jsonResponse({ ok: true, data: result })
-  })
-
-  addRoute('/api/tailscale/disconnect', ['POST'], async (request) => {
-    const body = await readJsonBody<{ id?: string }>(request)
-    if (typeof body.id !== 'string' || !body.id.trim()) {
-      return errorResponse('id is required', 400)
-    }
-    const snapshot = await service.disconnect(body.id.trim())
-    return jsonResponse({ ok: true, data: snapshot })
   })
 
   addRoute('/api/tailscale/ping', ['POST'], async (request) => {
@@ -331,11 +304,7 @@ export function registerTailscaleRoutes(ctx: Context, service: TailscaleService)
     if (typeof body.text !== 'string' || !body.text.trim()) {
       return errorResponse('text is required', 400)
     }
-    await service.remoteClient.sendRemotePrompt(
-      body.deviceId.trim(),
-      body.sessionId.trim(),
-      body.text.trim(),
-    )
+    await service.remoteClient.sendRemotePrompt(body.deviceId.trim(), body.sessionId.trim(), body.text.trim())
     return jsonResponse({ ok: true, data: { accepted: true } })
   })
 
@@ -364,11 +333,7 @@ export function registerTailscaleRoutes(ctx: Context, service: TailscaleService)
       return errorResponse('approvalId is required', 400)
     }
     const decision = body.decision === 'allowed-once' ? 'allowed-once' : 'rejected'
-    await service.remoteClient.decideRemoteApproval(
-      body.deviceId.trim(),
-      body.approvalId.trim(),
-      decision,
-    )
+    await service.remoteClient.decideRemoteApproval(body.deviceId.trim(), body.approvalId.trim(), decision)
     return jsonResponse({ ok: true, data: { decided: true, decision } })
   })
 

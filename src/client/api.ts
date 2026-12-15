@@ -1,18 +1,15 @@
 import type {
-  ConnectParams,
   ConnectedRemoteDevice,
   ConnectionMode,
   ConnectionTestResult,
   IncomingAuthRequest,
   LoginParams,
-  OpenConnectionResult,
   PingResult,
   RemoteControlStateSnapshot,
   RemoteSessionDetail,
   SaveConnectionInput,
   SavedConnection,
   TailscaleApiSnapshot,
-  TunnelStatus,
 } from '../types.js'
 
 interface ApiEnvelope<T> {
@@ -86,11 +83,8 @@ export const tailscaleApi = {
   }): Promise<TailscaleApiSnapshot> {
     return requestJson<TailscaleApiSnapshot>('expose', 'POST', params)
   },
-  connect(params: ConnectParams): Promise<{ tunnel: TunnelStatus; snapshot: TailscaleApiSnapshot }> {
-    return requestJson<{ tunnel: TunnelStatus; snapshot: TailscaleApiSnapshot }>('connect', 'POST', params)
-  },
-  disconnect(id: string): Promise<TailscaleApiSnapshot> {
-    return requestJson<TailscaleApiSnapshot>('disconnect', 'POST', { id })
+  direct(enabled: boolean, pairingCode: string): Promise<TailscaleApiSnapshot> {
+    return requestJson('direct', 'POST', { enabled, pairingCode })
   },
   ping(target: string): Promise<PingResult> {
     return requestJson<PingResult>('ping', 'POST', { target })
@@ -114,9 +108,6 @@ export const tailscaleApi = {
   }): Promise<ConnectionTestResult> {
     return requestJson<ConnectionTestResult>('connections/test', 'POST', params)
   },
-  openSavedConnection(id: string): Promise<OpenConnectionResult> {
-    return requestJson<OpenConnectionResult>('connections/open', 'POST', { id })
-  },
   openUrl(url: string): Promise<{ url: string }> {
     return requestJson<{ url: string }>('open-url', 'POST', { url })
   },
@@ -125,7 +116,10 @@ export const tailscaleApi = {
   getRcState(): Promise<RemoteControlStateSnapshot> {
     return requestJson<RemoteControlStateSnapshot>('rc/state', 'GET')
   },
-  decideIncomingAuth(requestId: string, approve: boolean): Promise<{
+  decideIncomingAuth(
+    requestId: string,
+    approve: boolean,
+  ): Promise<{
     request: IncomingAuthRequest
     state: RemoteControlStateSnapshot
   }> {
@@ -162,7 +156,12 @@ export const tailscaleApi = {
     deviceId: string,
     workspaceId?: string,
     cwd?: string,
-  ): Promise<{ sessionId: string; workspaceId?: string; device: ConnectedRemoteDevice; state: RemoteControlStateSnapshot }> {
+  ): Promise<{
+    sessionId: string
+    workspaceId?: string
+    device: ConnectedRemoteDevice
+    state: RemoteControlStateSnapshot
+  }> {
     return requestJson('rc/devices/session/create', 'POST', { deviceId, workspaceId, cwd })
   },
   sendRemotePrompt(deviceId: string, sessionId: string, text: string): Promise<{ accepted: boolean }> {

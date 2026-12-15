@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,7 +24,7 @@ var nonDNSChars = regexp.MustCompile(`[^a-z0-9-]+`)
 var urlInLogRegex = regexp.MustCompile(`https://[a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
 
 // EmbeddedNode wraps tsnet.Server, interactive login watching, peer discovery,
-// server reverse-proxy exposure, and client P2P loopback tunnels.
+// server reverse-proxy exposure, and authenticated RPC.
 type EmbeddedNode struct {
 	mu           sync.Mutex
 	writer       *JSONWriter
@@ -37,8 +38,7 @@ type EmbeddedNode struct {
 	authURL      string
 	lastError    string
 
-	expose  *ServerProxy
-	tunnels *TunnelManager
+	expose *ServerProxy
 }
 
 func NewEmbeddedNode(writer *JSONWriter, defaultHostname, defaultStateDir string) *EmbeddedNode {
@@ -51,7 +51,6 @@ func NewEmbeddedNode(writer *JSONWriter, defaultHostname, defaultStateDir string
 		stateDir:     defaultStateDir,
 		backendState: "Stopped",
 		expose:       NewServerProxy(),
-		tunnels:      NewTunnelManager(),
 	}
 }
 
@@ -78,23 +77,29 @@ func sanitizeHostname(raw string) string {
 }
 
 func (n *EmbeddedNode) ensureStartedLocked(params LoginParams) error {
+	control := strings.TrimSpace(params.ControlURL)
+	if control != "" {
+		u, err := url.Parse(control)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("invalid HTTPS control URL")
+		}
+	}
+	if n.ts != nil {
+		if n.controlURL != control {
+			return errors.New("log out before changing control server")
+		}
+		return nil
+	}
+	n.controlURL = control
 	if params.Hostname != "" {
 		n.hostname = sanitizeHostname(params.Hostname)
 	}
 	if params.StateDir != "" {
 		n.stateDir = params.StateDir
 	}
-	if params.ControlURL != "" {
-		n.controlURL = strings.TrimSpace(params.ControlURL)
-	}
 	if n.stateDir == "" {
 		home, _ := os.UserHomeDir()
 		n.stateDir = filepath.Join(home, ".dsh", "tailscale", "tsnet-state")
-	}
-
-	// If already running with different hostname/stateDir/controlURL, restart cleanly.
-	if n.ts != nil {
-		return nil
 	}
 
 	if err := os.MkdirAll(n.stateDir, 0o700); err != nil {
@@ -116,16 +121,8 @@ func (n *EmbeddedNode) ensureStartedLocked(params LoginParams) error {
 		},
 		UserLogf: func(format string, args ...any) {
 			msg := fmt.Sprintf(format, args...)
-			n.writer.Log("info", msg)
-			if match := urlInLogRegex.FindString(msg); match != "" && strings.Contains(match, "login") {
-				n.mu.Lock()
-				changed := n.authURL != match
-				n.authURL = match
-				n.mu.Unlock()
-				if changed {
-					go n.emitState()
-				}
-			}
+			n.writer.Log("info", urlInLogRegex.ReplaceAllString(msg, "[redacted]"))
+
 		},
 	}
 
@@ -268,7 +265,6 @@ func (n *EmbeddedNode) Login(ctx context.Context, params LoginParams) (NodeStatu
 
 func (n *EmbeddedNode) Logout(ctx context.Context) (NodeStatus, error) {
 	_ = n.expose.Stop()
-	n.tunnels.CloseAll()
 
 	n.mu.Lock()
 	lc := n.lc
@@ -326,30 +322,6 @@ func (n *EmbeddedNode) Unexpose() (ExposeStatus, error) {
 	return st, err
 }
 
-func (n *EmbeddedNode) Connect(ctx context.Context, params ConnectParams) (TunnelStatus, error) {
-	n.mu.Lock()
-	ts := n.ts
-	n.mu.Unlock()
-
-	if ts == nil {
-		return TunnelStatus{}, errors.New("tailscale node is not started; login first")
-	}
-	status := n.Status(ctx)
-	if status.BackendState != "Running" {
-		return TunnelStatus{}, fmt.Errorf("tailscale node is not ready (state: %s); complete login first", status.BackendState)
-	}
-
-	tun, err := n.tunnels.Connect(ts.Dial, params, n.writer.Log)
-	n.emitState()
-	return tun, err
-}
-
-func (n *EmbeddedNode) Disconnect(id string) error {
-	err := n.tunnels.Disconnect(id)
-	n.emitState()
-	return err
-}
-
 func (n *EmbeddedNode) Ping(ctx context.Context, target string) (PingResult, error) {
 	n.mu.Lock()
 	lc := n.lc
@@ -384,9 +356,6 @@ func (n *EmbeddedNode) Ping(ctx context.Context, target string) (PingResult, err
 
 func (n *EmbeddedNode) resolvePeerIP(ctx context.Context, lc *local.Client, target string) (netip.Addr, error) {
 	trimmed := strings.TrimSpace(target)
-	if ip, err := netip.ParseAddr(trimmed); err == nil {
-		return ip, nil
-	}
 	st, err := lc.Status(ctx)
 	if err != nil {
 		return netip.Addr{}, err
@@ -395,6 +364,11 @@ func (n *EmbeddedNode) resolvePeerIP(ctx context.Context, lc *local.Client, targ
 	for _, peer := range st.Peer {
 		dns := strings.ToLower(strings.TrimSuffix(peer.DNSName, "."))
 		host := strings.ToLower(peer.HostName)
+		for _, ip := range peer.TailscaleIPs {
+			if ip.String() == trimmed {
+				return ip, nil
+			}
+		}
 		if (dns == needle || host == needle) && len(peer.TailscaleIPs) > 0 {
 			return peer.TailscaleIPs[0], nil
 		}
@@ -423,7 +397,7 @@ func (n *EmbeddedNode) Status(ctx context.Context) NodeStatus {
 		AuthURL:      authURL,
 		Peers:        []PeerInfo{},
 		Expose:       n.expose.Status(),
-		Tunnels:      n.tunnels.List(),
+		Tunnels:      []TunnelStatus{},
 		LastError:    lastError,
 	}
 
@@ -510,7 +484,11 @@ func (n *EmbeddedNode) Status(ctx context.Context) NodeStatus {
 			httpsURL = "https://" + dns
 			httpURL = "http://" + dns
 		} else if len(ips) > 0 {
-			httpURL = "http://" + ips[0]
+			if strings.Contains(ips[0], ":") {
+				httpURL = "http://[" + ips[0] + "]"
+			} else {
+				httpURL = "http://" + ips[0]
+			}
 		}
 		peers = append(peers, PeerInfo{
 			ID:             string(peer.ID),
@@ -548,7 +526,6 @@ func (n *EmbeddedNode) emitState() {
 
 func (n *EmbeddedNode) Shutdown() {
 	_ = n.expose.Stop()
-	n.tunnels.CloseAll()
 
 	n.mu.Lock()
 	cancel := n.watchCancel

@@ -67,13 +67,18 @@ export function returnToLocalConversation(): void {
   returnToLocalPanelFn?.()
 }
 
+let revision = 0
+
 export function setRcSnapshot(rc: RemoteControlStateSnapshot): void {
+  revision++
   setState({ rc, error: null })
 }
 
 export async function refreshRcState(): Promise<RemoteControlStateSnapshot | null> {
+  const current = ++revision
   try {
     const rc = await tailscaleApi.getRcState()
+    if (current !== revision) return state.rc
     setState({ rc, error: null })
     return rc
   } catch (err) {

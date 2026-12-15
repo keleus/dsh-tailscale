@@ -4,7 +4,8 @@
  * or system DNS modifications.
  */
 import { spawn } from 'node:child_process'
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { access, mkdir, readFile, writeFile, rename } from 'node:fs/promises'
 import { homedir, hostname as osHostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
@@ -12,23 +13,18 @@ import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { registerTailscaleRoutes } from './api-routes.js'
-import {
-  ConnectionsStore,
-  buildLaunchUrl,
-  probeDirectConnection,
-} from './connections-store.js'
+import { ConnectionsStore, probeDirectConnection } from './connections-store.js'
+import { PairingStore } from './pairing-store.js'
 import { RemoteControlClient } from './remote-control-client.js'
 import { RemoteControlHost } from './remote-control-host.js'
 import { SidecarManager } from './sidecar-manager.js'
 import type {
-  ConnectParams,
   ConnectedRemoteDevice,
   ConnectionMode,
   ConnectionTestResult,
   IncomingAuthRequest,
   LoginParams,
   NodeStatus,
-  OpenConnectionResult,
   PingResult,
   RemoteControlStateSnapshot,
   RemoteSessionDetail,
@@ -36,12 +32,11 @@ import type {
   SavedConnection,
   TailscaleApiSnapshot,
   TailscalePluginConfig,
-  TunnelStatus,
 } from './types.js'
 
 export type * from './types.js'
 export { SidecarManager, resolveDefaultBinaryPath } from './sidecar-manager.js'
-export { ConnectionsStore, buildLaunchUrl, normalizeTargetUrl, probeDirectConnection } from './connections-store.js'
+export { ConnectionsStore, normalizeTargetUrl, probeDirectConnection } from './connections-store.js'
 export { RemoteControlHost } from './remote-control-host.js'
 export { RemoteControlClient } from './remote-control-client.js'
 
@@ -54,11 +49,9 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-interface PersistedActiveTunnel {
-  targetUrl: string
-  localPort?: number
-  insecureSkipVerify?: boolean
-  pairingCode?: string
+interface SavedListeners {
+  tsnet?: { pairingCode: string; preferHttps: boolean }
+  direct?: { origin: string; pairingCode: string }
 }
 
 interface PersistedPreferences {
@@ -66,13 +59,7 @@ interface PersistedPreferences {
   controlUrl?: string
   autoExpose?: boolean
   preferHttps?: boolean
-  serverPairingCode?: string
-  /** Whether the user has logged into embedded tsnet (auto-resume across plugin reloads). */
   tsnetEnabled?: boolean
-  /** Whether Server Expose was turned on (auto-restore once tsnet reaches Running). */
-  exposeActive?: boolean
-  /** Active client P2P tunnels to restore once tsnet reaches Running. */
-  activeTunnels?: PersistedActiveTunnel[]
 }
 
 async function hasSavedTsnetState(tsnetStateDir: string): Promise<boolean> {
@@ -122,11 +109,15 @@ export class TailscaleService extends Service {
     autoExpose: z.boolean().default(false),
     preferHttps: z.boolean().default(true),
     binaryPath: z.string(),
+    directOrigin: z.string(),
+    directCertFile: z.string(),
+    directKeyFile: z.string(),
   })
 
   private readonly owner: Context
   private readonly pluginConfig: TailscalePluginConfig
   private readonly baseDir: string
+  private readonly store: PairingStore
   private readonly tsnetStateDir: string
   private readonly prefsPath: string
   private readonly connectionsStore: ConnectionsStore
@@ -136,9 +127,9 @@ export class TailscaleService extends Service {
 
   private prefs: PersistedPreferences = {}
   private autoExposedOnce = false
-  private restoredTsnetConnectionsOnce = false
+  private lifecycle: Promise<void> = Promise.resolve()
+  private closing = false
   private tsnetRunning = false
-  private lastExposeUrl: string | null = null
   private readonly onlinePeerKeys = new Set<string>()
 
   constructor(ctx: Context, config?: Partial<TailscalePluginConfig>) {
@@ -146,6 +137,8 @@ export class TailscaleService extends Service {
     this.owner = ctx
     this.pluginConfig = TailscaleService.Config(config ?? {})
     this.baseDir = defaultBaseDir(ctx, this.pluginConfig.stateDir)
+    this.store = new PairingStore(this.baseDir)
+    this.store.load()
     this.tsnetStateDir = join(this.baseDir, 'tsnet-state')
     this.prefsPath = join(this.baseDir, 'settings.json')
     this.connectionsStore = new ConnectionsStore(join(this.baseDir, 'connections.json'))
@@ -157,25 +150,20 @@ export class TailscaleService extends Service {
     })
 
     this.remoteClient = new RemoteControlClient({
-      filePath: join(this.baseDir, 'remote-devices.json'),
+      store: this.store,
       sidecar: this.sidecar,
       getNodeHostname: () => this.effectiveHostname(),
       isTsnetRunning: () => this.tsnetRunning,
-      getCallbackInfo: (mode) => this.getCallbackInfoForMode(mode),
     })
 
     this.remoteHost = new RemoteControlHost({
+      store: this.store,
       ctx,
-      grantsFile: join(this.baseDir, 'remote-grants.json'),
-      getLocalWebOrigin: () => this.getLocalDshOrigin(),
       getNodeHostname: () => this.effectiveHostname(),
-      onPeerOnlineBroadcast: (payload) => this.remoteClient.handlePeerOnlineBroadcast(payload),
-      postViaTsnet: (targetOrigin, path, body) => this.postToTsnetPeer(targetOrigin, path, body),
     })
 
     this.sidecar.on('state', (status: NodeStatus) => {
       this.tsnetRunning = status.backendState === 'Running'
-      this.lastExposeUrl = status.expose.active ? (status.expose.publicUrl || null) : null
       if (!this.tsnetRunning) {
         this.onlinePeerKeys.clear()
         return
@@ -190,69 +178,48 @@ export class TailscaleService extends Service {
         if (!key) continue
         currentOnline.add(key)
         if (!this.onlinePeerKeys.has(key)) {
-          if (peer.hostname) newlyOnlineHints.push(peer.hostname)
-          if (peer.dnsName) newlyOnlineHints.push(peer.dnsName)
-          for (const ip of peer.tailscaleIPs ?? []) newlyOnlineHints.push(ip)
+          if (peer.id) newlyOnlineHints.push(peer.id)
         }
       }
       this.onlinePeerKeys.clear()
       for (const k of currentOnline) this.onlinePeerKeys.add(k)
 
-      if (
-        (this.effectiveAutoExpose() || this.prefs.exposeActive === true) &&
-        !status.expose.active &&
-        !this.autoExposedOnce
-      ) {
-        const origin = this.getExposeTargetOrigin()
-        if (origin) {
-          this.autoExposedOnce = true
-          void this.sidecar
-            .expose({
-              targetUrl: origin,
-              preferHttps: this.effectivePreferHttps(),
-              pairingCode: this.effectiveServerPairingCode() || undefined,
-            })
-            .then(() => {
-              void this.remoteHost.broadcastOnline(['tsnet'])
-            })
-            .catch(() => {
-              this.autoExposedOnce = false
-            })
-        }
+      if (this.effectiveAutoExpose() && !status.expose.active && !this.autoExposedOnce && !this.closing) {
+        this.autoExposedOnce = true
+        void this.expose(this.store.get<SavedListeners>('listeners')?.tsnet).catch(() =>
+          this.owner.logger?.warn?.('Tailscale automatic exposure failed'),
+        )
       }
-
-      if (!this.restoredTsnetConnectionsOnce) {
-        this.restoredTsnetConnectionsOnce = true
-        void this.restoreTsnetConnections(status)
-      } else if (newlyOnlineHints.length > 0) {
-        this.remoteClient.notifyPeersOnline(newlyOnlineHints)
-      }
+      if (newlyOnlineHints.length) this.remoteClient.notifyPeersOnline(newlyOnlineHints)
     })
   }
 
   async [Service.init](): Promise<void> {
-    await Promise.all([
-      this.loadPreferences(),
-      this.connectionsStore.load(),
-      this.remoteHost.start(),
-      this.remoteClient.load(),
-    ])
+    await Promise.all([this.loadPreferences(), this.connectionsStore.load()])
+    await this.retireLegacyCredentials()
+    await this.remoteHost.start()
+    this.remoteClient.load()
     const ctx = this.owner
 
     ctx.effect(() => {
       const disposeRoutes = registerTailscaleRoutes(ctx, this)
       return async () => {
+        this.closing = true
         disposeRoutes()
+        this.remoteHost.disableBridge()
+        await this.lifecycle
         this.remoteClient.dispose()
         await this.remoteHost.dispose()
         await this.sidecar.dispose()
       }
     }, 'dsh-tailscale: routes and sidecar lifecycle')
 
-    // Immediately restore previously authorized LAN / direct remote-control devices
-    // and broadcast online presence to any authorized direct controllers
-    void this.remoteClient.reconnectSavedDevices('direct')
-    void this.remoteHost.broadcastOnline(['direct'])
+    const direct = this.store.get<SavedListeners>('listeners')?.direct
+    if (direct && direct.origin === this.pluginConfig.directOrigin) {
+      await this.directListener(true, direct.pairingCode).catch(() =>
+        this.owner.logger?.warn?.('LAN listener restore failed'),
+      )
+    }
 
     // Auto-resume embedded tsnet node if explicitly enabled, previously logged in, or state exists on disk
     if (this.sidecar.isBinaryAvailable() && this.prefs.tsnetEnabled !== false) {
@@ -261,55 +228,46 @@ export class TailscaleService extends Service {
         this.prefs.tsnetEnabled === true ||
         (await hasSavedTsnetState(this.tsnetStateDir))
       if (shouldResume) {
-        void this.resumeTsnetSilently().catch((err) => {
+        void this.exclusive(() => this.resumeTsnetSilently()).catch((err) => {
           this.owner.logger?.warn?.('dsh-tailscale auto-resume failed:', err)
         })
       }
     }
   }
 
-  private getCallbackInfoForMode(mode: ConnectionMode): { url: string; mode: ConnectionMode } | null {
-    if (mode === 'tsnet') {
-      if (this.lastExposeUrl) {
-        return { url: this.lastExposeUrl, mode: 'tsnet' }
-      }
-      return null
-    }
-    const localOrigin = this.remoteHost.getOrigin()
-    return localOrigin ? { url: localOrigin, mode: 'direct' } : null
+  // All listener changes run in order, including logout and automatic startup.
+  private exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.lifecycle.then(() => {
+      if (this.closing) throw new Error('Plugin closing')
+      return work()
+    })
+    this.lifecycle = next.then(
+      () => {},
+      () => {},
+    )
+    return next
   }
 
-  private async postToTsnetPeer(targetOrigin: string, path: string, body: unknown): Promise<void> {
-    if (!this.tsnetRunning) return
-    const status = await this.sidecar.status().catch(() => null)
-    const existing = status?.tunnels.find((t) => {
+  private async atomicSave(path: string, data: unknown) {
+    await mkdir(this.baseDir, { recursive: true, mode: 0o700 })
+    const tmp = path + '.' + randomUUID() + '.tmp'
+    await writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600, flag: 'wx' })
+    await rename(tmp, path)
+  }
+
+  private async retireLegacyCredentials() {
+    // V1 bearer material cannot safely be upgraded to a device key.
+    for (const name of ['remote-grants.json', 'remote-devices.json']) {
+      const path = join(this.baseDir, name)
       try {
-        return new URL(t.targetUrl).origin === new URL(targetOrigin).origin
-      } catch {
-        return false
-      }
-    })
-    let localOrigin = existing?.localUrl ?? null
-    let tempTunnelId: string | null = null
-    if (!localOrigin) {
-      const tun = await this.sidecar.connect({ targetUrl: targetOrigin })
-      localOrigin = tun.localUrl
-      tempTunnelId = tun.id
-    }
-    try {
-      const endpoint = new URL(path, localOrigin.endsWith('/') ? localOrigin : `${localOrigin}/`).toString()
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(5_000),
-      })
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`)
-      }
-    } finally {
-      if (tempTunnelId) {
-        await this.sidecar.disconnect({ id: tempTunnelId }).catch(() => undefined)
+        const data = JSON.parse(await readFile(path, 'utf8'))
+        if (data.version !== 1) continue
+        if (name === 'remote-devices.json' && Array.isArray(data.devices)) {
+          await this.connectionsStore.importAddresses(data.devices)
+        }
+        await this.atomicSave(path, { version: 2, retired: true })
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
       }
     }
   }
@@ -323,75 +281,32 @@ export class TailscaleService extends Service {
     })
   }
 
-  private async restoreTsnetConnections(status: NodeStatus): Promise<void> {
-    const existingTargets = new Set(status.tunnels.map((t) => t.targetUrl))
-    const savedTunnels = Array.isArray(this.prefs.activeTunnels) ? this.prefs.activeTunnels : []
-    for (const tun of savedTunnels) {
-      if (!tun?.targetUrl || existingTargets.has(tun.targetUrl)) continue
-      try {
-        await this.sidecar.connect({
-          targetUrl: tun.targetUrl,
-          localPort: tun.localPort,
-          insecureSkipVerify: tun.insecureSkipVerify,
-          pairingCode: tun.pairingCode,
-        })
-        existingTargets.add(tun.targetUrl)
-      } catch (err) {
-        this.owner.logger?.warn?.('dsh-tailscale tunnel restore failed:', err)
-      }
-    }
-
-    // Reconnect previously authorized tsnet remote-control devices
-    await this.remoteClient.reconnectSavedDevices('tsnet')
-  }
-
-  private async rememberActiveTunnel(tun: PersistedActiveTunnel): Promise<void> {
-    const current = Array.isArray(this.prefs.activeTunnels) ? this.prefs.activeTunnels : []
-    const next = current.filter((item) => item.targetUrl !== tun.targetUrl)
-    next.push({
-      targetUrl: tun.targetUrl,
-      ...(tun.localPort ? { localPort: tun.localPort } : {}),
-      ...(tun.insecureSkipVerify ? { insecureSkipVerify: true } : {}),
-      ...(tun.pairingCode ? { pairingCode: tun.pairingCode } : {}),
-    })
-    await this.savePreferences({ activeTunnels: next })
-  }
-
-  private async forgetActiveTunnel(targetUrl: string): Promise<void> {
-    const current = Array.isArray(this.prefs.activeTunnels) ? this.prefs.activeTunnels : []
-    const next = current.filter((item) => item.targetUrl !== targetUrl)
-    if (next.length !== current.length) {
-      await this.savePreferences({ activeTunnels: next })
-    }
-  }
-
   private async loadPreferences(): Promise<void> {
     try {
-      const raw = await readFile(this.prefsPath, 'utf8')
-      const parsed = JSON.parse(raw) as PersistedPreferences
-      if (parsed && typeof parsed === 'object') {
-        this.prefs = parsed
+      const raw = JSON.parse(await readFile(this.prefsPath, 'utf8'))
+      const { hostname, controlUrl, preferHttps, tsnetEnabled } = raw
+      this.prefs = {
+        hostname,
+        controlUrl,
+        preferHttps,
+        tsnetEnabled,
+        autoExpose:
+          raw.autoExpose === false || raw.exposeActive === false || raw.serverPairingCode ? false : undefined,
       }
-    } catch {
-      this.prefs = {}
+      await this.savePreferences({})
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
     }
   }
 
-  private async savePreferences(patch: Partial<PersistedPreferences>): Promise<void> {
-    this.prefs = { ...this.prefs, ...patch }
-    await mkdir(this.baseDir, { recursive: true, mode: 0o700 })
-    await writeFile(this.prefsPath, JSON.stringify(this.prefs, null, 2), {
-      encoding: 'utf8',
-      mode: 0o600,
-    })
+  private async savePreferences(patch: Partial<PersistedPreferences>) {
+    const next = { ...this.prefs, ...patch }
+    await this.atomicSave(this.prefsPath, next)
+    this.prefs = next
   }
 
   effectiveHostname(): string {
-    return (
-      this.prefs.hostname?.trim() ||
-      this.pluginConfig.hostname?.trim() ||
-      defaultNodeHostname()
-    )
+    return this.prefs.hostname?.trim() || this.pluginConfig.hostname?.trim() || defaultNodeHostname()
   }
 
   effectiveControlUrl(): string {
@@ -399,15 +314,18 @@ export class TailscaleService extends Service {
   }
 
   effectiveAutoExpose(): boolean {
-    return this.prefs.autoExpose ?? this.pluginConfig.autoExpose
+    return (
+      !!this.store.get<SavedListeners>('listeners')?.tsnet ||
+      (this.prefs.autoExpose ?? this.pluginConfig.autoExpose)
+    )
+  }
+
+  private saveListeners(patch: Partial<SavedListeners>) {
+    this.store.save('listeners', { ...this.store.get<SavedListeners>('listeners'), ...patch })
   }
 
   effectivePreferHttps(): boolean {
     return this.prefs.preferHttps ?? this.pluginConfig.preferHttps
-  }
-
-  effectiveServerPairingCode(): string {
-    return this.prefs.serverPairingCode?.trim() || ''
   }
 
   /** Reads the local DSH WebServer origin (e.g. `http://127.0.0.1:3080`) when mounted. */
@@ -419,16 +337,6 @@ export class TailscaleService extends Service {
     } catch {
       return null
     }
-  }
-
-  /**
-   * Returns the loopback origin that tsnet Expose should reverse-proxy to.
-   * Always prefers `remoteHost.getOrigin()` because it serves `/tailscale-rc/*` AND
-   * transparently proxies all other routes to `ctx.webServer` when Web mode is active,
-   * enabling Remote Control in BOTH DSH Desktop and DSH Web!
-   */
-  getExposeTargetOrigin(): string | null {
-    return this.remoteHost.getOrigin() ?? this.getLocalDshOrigin()
   }
 
   async getSnapshot(): Promise<TailscaleApiSnapshot> {
@@ -447,7 +355,8 @@ export class TailscaleService extends Service {
         autoStart: this.pluginConfig.autoStart,
         autoExpose: this.effectiveAutoExpose(),
         preferHttps: this.effectivePreferHttps(),
-        serverPairingCode: this.effectiveServerPairingCode(),
+        directOrigin: this.pluginConfig.directOrigin,
+        directActive: this.remoteHost.directActive,
       },
       recentLogs: this.sidecar.getRecentLogs(),
     }
@@ -464,7 +373,10 @@ export class TailscaleService extends Service {
     }
   }
 
-  async decideIncomingAuth(requestId: string, approve: boolean): Promise<{
+  async decideIncomingAuth(
+    requestId: string,
+    approve: boolean,
+  ): Promise<{
     request: IncomingAuthRequest
     state: RemoteControlStateSnapshot
   }> {
@@ -511,10 +423,14 @@ export class TailscaleService extends Service {
     return this.remoteClient.getRemoteSession(deviceId, sessionId)
   }
 
-  async login(params: LoginParams): Promise<TailscaleApiSnapshot> {
+  login(params: LoginParams) {
+    return this.exclusive(() => this.loginExclusive(params))
+  }
+
+  private async loginExclusive(params: LoginParams): Promise<TailscaleApiSnapshot> {
     const hostname = params.hostname?.trim() || this.effectiveHostname()
     const controlUrl = params.controlUrl !== undefined ? params.controlUrl.trim() : this.effectiveControlUrl()
-    await this.savePreferences({ hostname, controlUrl, tsnetEnabled: true })
+    if (controlUrl && new URL(controlUrl).protocol !== 'https:') throw new Error('Control URL requires HTTPS')
 
     await this.sidecar.login({
       hostname,
@@ -524,53 +440,84 @@ export class TailscaleService extends Service {
       ephemeral: params.ephemeral,
       interactive: params.interactive,
     })
+    await this.savePreferences({ hostname, controlUrl, tsnetEnabled: true })
     return this.getSnapshot()
   }
 
-  async logout(): Promise<TailscaleApiSnapshot> {
-    this.autoExposedOnce = false
-    this.restoredTsnetConnectionsOnce = false
-    await this.savePreferences({
-      tsnetEnabled: false,
-      exposeActive: false,
-      activeTunnels: [],
+  logout() {
+    this.autoExposedOnce = true
+    this.remoteHost.disableBridge()
+    this.tsnetRunning = false
+    this.remoteClient.stopMode('tsnet')
+    return this.exclusive(async () => {
+      this.remoteHost.disableBridge()
+      try {
+        this.saveListeners({ tsnet: undefined })
+        await this.sidecar.logout()
+      } finally {
+        await this.savePreferences({ tsnetEnabled: false, autoExpose: false })
+      }
+      return this.getSnapshot()
     })
-    await this.sidecar.logout()
-    return this.getSnapshot()
   }
 
-  async expose(options?: {
-    targetUrl?: string
-    preferHttps?: boolean
-    pairingCode?: string
-  }): Promise<TailscaleApiSnapshot> {
-    const targetUrl = options?.targetUrl?.trim() || this.getExposeTargetOrigin()
-    if (!targetUrl) {
-      throw new Error(
-        'Cannot determine local DSH or Remote Control loopback URL. Provide targetUrl explicitly.',
-      )
-    }
-    const preferHttps = options?.preferHttps ?? this.effectivePreferHttps()
-    const pairingCode =
-      options?.pairingCode !== undefined
-        ? options.pairingCode.trim()
-        : this.effectiveServerPairingCode()
-    await this.savePreferences({ preferHttps, serverPairingCode: pairingCode, exposeActive: true })
-    await this.sidecar.expose({
-      targetUrl,
-      preferHttps,
-      pairingCode: pairingCode || undefined,
+  expose(options?: { targetUrl?: string; preferHttps?: boolean; pairingCode?: string }) {
+    return this.exclusive(async () => {
+      if (options?.targetUrl !== undefined) throw new Error('Custom exposure targets are disabled')
+      const targetUrl = this.remoteHost.getOrigin()
+      if (!targetUrl) throw new Error('Private listener unavailable')
+      const preferHttps = options?.preferHttps ?? this.effectivePreferHttps()
+      const code = options?.pairingCode?.trim() ?? ''
+      if (code && (code.length < 16 || code.length > 128))
+        throw new Error('Use a 16–128 character pairing code')
+      this.autoExposedOnce = true
+      const bridgeKey = this.remoteHost.enableBridge(code)
+      try {
+        await this.sidecar.expose({ targetUrl, preferHttps, bridgeKey, pairingCodeRequired: Boolean(code) })
+        await this.savePreferences({ preferHttps, autoExpose: false })
+        this.saveListeners({ tsnet: { preferHttps, pairingCode: code } })
+        return await this.getSnapshot()
+      } catch (err) {
+        this.remoteHost.disableBridge()
+        await this.sidecar.unexpose().catch(() => {})
+        throw err
+      }
     })
-    // Notify authorized Tailscale controllers that this host is now reachable
-    void this.remoteHost.broadcastOnline(['tsnet'])
-    return this.getSnapshot()
   }
 
-  async unexpose(): Promise<TailscaleApiSnapshot> {
-    this.autoExposedOnce = false
-    await this.savePreferences({ exposeActive: false })
-    await this.sidecar.unexpose()
-    return this.getSnapshot()
+  unexpose() {
+    this.autoExposedOnce = true
+    this.remoteHost.disableBridge()
+    return this.exclusive(async () => {
+      this.remoteHost.disableBridge()
+      try {
+        this.saveListeners({ tsnet: undefined })
+        await this.sidecar.unexpose()
+      } finally {
+        await this.savePreferences({ autoExpose: false })
+      }
+      return this.getSnapshot()
+    })
+  }
+
+  directListener(enabled: boolean, code: string) {
+    return this.exclusive(async () => {
+      const { directOrigin: origin, directCertFile: certFile, directKeyFile: keyFile } = this.pluginConfig
+      if (!enabled) {
+        await this.remoteHost.stopDirect()
+        this.saveListeners({ direct: undefined })
+      } else {
+        if (!origin || !certFile || !keyFile) throw new Error('Configure a direct HTTPS listener first')
+        await this.remoteHost.startDirect({ origin, certFile, keyFile }, code.trim())
+        try {
+          this.saveListeners({ direct: { origin, pairingCode: code.trim() } })
+        } catch (err) {
+          await this.remoteHost.stopDirect()
+          throw err
+        }
+      }
+      return this.getSnapshot()
+    })
   }
 
   async saveConnection(input: SaveConnectionInput): Promise<{
@@ -596,72 +543,13 @@ export class TailscaleService extends Service {
     pairingCode?: string
   }): Promise<ConnectionTestResult> {
     let targetUrl = params.targetUrl?.trim()
-    let pairingCode = params.pairingCode?.trim()
     if (params.id) {
       const saved = this.connectionsStore.get(params.id)
-      if (!saved) {
-        throw new Error(`Saved connection ${JSON.stringify(params.id)} not found`)
-      }
-      targetUrl = targetUrl || saved.targetUrl
-      pairingCode = pairingCode ?? saved.pairingCode
+      if (!saved || saved.mode !== 'direct') throw new Error('Unknown direct connection')
+      targetUrl = saved.targetUrl
     }
-    if (!targetUrl) {
-      throw new Error('targetUrl is required')
-    }
-    return probeDirectConnection(targetUrl, pairingCode)
-  }
-
-  async openSavedConnection(id: string): Promise<OpenConnectionResult> {
-    const saved = this.connectionsStore.get(id)
-    if (!saved) {
-      throw new Error(`Saved connection ${JSON.stringify(id)} not found`)
-    }
-    const updated = (await this.connectionsStore.touchLastUsed(id)) ?? saved
-
-    if (updated.mode === 'tsnet') {
-      const tunnel = await this.sidecar.connect({
-        targetUrl: updated.targetUrl,
-        localPort: updated.localPort,
-        insecureSkipVerify: updated.insecureSkipVerify,
-        pairingCode: updated.pairingCode || undefined,
-      })
-      await this.rememberActiveTunnel({
-        targetUrl: tunnel.targetUrl,
-        localPort: updated.localPort,
-        insecureSkipVerify: updated.insecureSkipVerify,
-        pairingCode: updated.pairingCode || undefined,
-      })
-      const launchUrl = buildLaunchUrl(tunnel.localUrl, updated.pairingCode)
-      const snapshot = await this.getSnapshot()
-      return { connection: updated, launchUrl, tunnel, snapshot }
-    }
-
-    // Direct LAN / existing-P2P mode: no embedded tsnet tunnel needed
-    const launchUrl = buildLaunchUrl(updated.targetUrl, updated.pairingCode)
-    const snapshot = await this.getSnapshot()
-    return { connection: updated, launchUrl, snapshot }
-  }
-
-  async connect(params: ConnectParams): Promise<{ tunnel: TunnelStatus; snapshot: TailscaleApiSnapshot }> {
-    const tunnel = await this.sidecar.connect(params)
-    await this.rememberActiveTunnel({
-      targetUrl: tunnel.targetUrl,
-      localPort: params.localPort,
-      insecureSkipVerify: params.insecureSkipVerify,
-      pairingCode: params.pairingCode,
-    })
-    const snapshot = await this.getSnapshot()
-    return { tunnel, snapshot }
-  }
-
-  async disconnect(id: string): Promise<TailscaleApiSnapshot> {
-    const before = await this.sidecar.status().catch(() => null)
-    const matched = before?.tunnels.find((t) => t.id === id)
-    await this.sidecar.disconnect({ id })
-    if (matched?.targetUrl) {
-      await this.forgetActiveTunnel(matched.targetUrl)
-    }
-    return this.getSnapshot()
+    if (!targetUrl) throw new Error('targetUrl is required')
+    return probeDirectConnection(targetUrl)
   }
 
   async ping(target: string): Promise<PingResult> {
@@ -669,7 +557,7 @@ export class TailscaleService extends Service {
   }
 
   /**
-   * Opens an http(s) URL in the host operating system's default web browser.
+   * Opens a verified Tailscale link in the host operating system's default web browser.
    * Uses `spawn` with `shell: false` to prevent command injection and ensure links
    * open reliably even inside DSH Desktop (Electron) where `window.open` is restricted.
    */
@@ -681,8 +569,13 @@ export class TailscaleService extends Service {
     } catch {
       throw new Error(`Invalid URL: ${rawUrl}`)
     }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error(`Only http:// and https:// URLs can be opened (got ${parsed.protocol})`)
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.username ||
+      parsed.password ||
+      (trimmed !== TAILSCALE_DNS_SETTINGS_URL && trimmed !== this.sidecar.getCachedStatus().authUrl)
+    ) {
+      throw new Error('Only the active sign-in URL or Tailscale settings can be opened')
     }
 
     const href = parsed.toString()

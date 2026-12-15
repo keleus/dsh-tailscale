@@ -6,15 +6,12 @@ import { createInterface } from 'node:readline'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type {
-  ConnectParams,
-  DisconnectParams,
   ExposeParams,
   ExposeStatus,
   LoginParams,
   NodeStatus,
   PingResult,
   SidecarLogEntry,
-  TunnelStatus,
 } from './types.js'
 
 interface SidecarRpcResponse {
@@ -129,7 +126,10 @@ export class SidecarManager extends EventEmitter {
   }
 
   private pushLog(level: SidecarLogEntry['level'], message: string): void {
-    const trimmed = message.trim()
+    const trimmed = message
+      .replace(/https?:\/\/\S+|tskey-\S+/gi, '[redacted]')
+      .trim()
+      .slice(0, 500)
     if (!trimmed) return
     const entry: SidecarLogEntry = {
       timestamp: new Date().toISOString(),
@@ -167,12 +167,7 @@ export class SidecarManager extends EventEmitter {
 
     return new Promise<void>((resolveReady, rejectReady) => {
       let settled = false
-      const args = [
-        '--hostname',
-        this.defaultHostname,
-        '--state-dir',
-        this.stateDir,
-      ]
+      const args = ['--hostname', this.defaultHostname, '--state-dir', this.stateDir]
 
       const child = spawn(this.binaryPath, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -195,7 +190,7 @@ export class SidecarManager extends EventEmitter {
         try {
           msg = JSON.parse(trimmed) as SidecarRpcResponse
         } catch {
-          this.pushLog('warn', `sidecar non-json stdout: ${trimmed}`)
+          this.pushLog('warn', 'Malformed sidecar output')
           return
         }
 
@@ -219,10 +214,7 @@ export class SidecarManager extends EventEmitter {
           }
           if (msg.event === 'log' && msg.data && typeof msg.data === 'object') {
             const logData = msg.data as { level?: string; message?: string }
-            const level =
-              logData.level === 'error' || logData.level === 'warn'
-                ? logData.level
-                : 'info'
+            const level = logData.level === 'error' || logData.level === 'warn' ? logData.level : 'info'
             this.pushLog(level, logData.message ?? '')
           }
           return
@@ -241,6 +233,9 @@ export class SidecarManager extends EventEmitter {
         }
       })
 
+      child.stdin.on('error', (error) => {
+        if (this.proc === child) this.rejectAllPending(error)
+      })
       const stderrRl = createInterface({ input: child.stderr })
       stderrRl.on('line', (line) => {
         this.pushLog('warn', line)
@@ -269,9 +264,7 @@ export class SidecarManager extends EventEmitter {
         if (!this.disposed && code !== 0) {
           this.pushLog('warn', reason)
         }
-        this.lastStatus = this.makeStoppedStatus(
-          !this.disposed && code !== 0 ? reason : undefined,
-        )
+        this.lastStatus = this.makeStoppedStatus(!this.disposed && code !== 0 ? reason : undefined)
         this.rejectAllPending(new Error(reason))
         if (!settled) {
           settled = true
@@ -290,24 +283,31 @@ export class SidecarManager extends EventEmitter {
     }
   }
 
-  async call<T>(method: string, params?: unknown, timeoutMs = 20_000): Promise<T> {
+  async call<T>(method: string, params?: unknown, timeoutMs = 20_000, signal?: AbortSignal): Promise<T> {
     await this.ensureStarted()
     const proc = this.proc
     if (!proc || !proc.stdin.writable) {
       throw new Error('dsh-tailscale sidecar stdin is not writable')
     }
 
+    signal?.throwIfAborted()
     const id = randomUUID()
-    const payload = JSON.stringify(
-      params === undefined ? { id, method } : { id, method, params },
-    )
+    const payload = JSON.stringify(params === undefined ? { id, method } : { id, method, params })
 
+    if (Buffer.byteLength(payload) > 950_000) throw new Error('RPC request too large')
+    const abort = () => {
+      const entry = this.pending.get(id)
+      if (!entry) return
+      this.pending.delete(id)
+      clearTimeout(entry.timer)
+      if (method === 'remoteCall' && proc.stdin.writable) {
+        proc.stdin.write(JSON.stringify({ method: 'cancel', id: randomUUID(), params: id }) + '\n')
+      }
+      entry.reject(new Error('RPC cancelled or timed out'))
+    }
     return new Promise<T>((resolveCall, rejectCall) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        rejectCall(new Error(`dsh-tailscale sidecar RPC "${method}" timed out after ${timeoutMs}ms`))
-      }, timeoutMs)
-
+      const timer = setTimeout(abort, timeoutMs)
+      signal?.addEventListener('abort', abort, { once: true })
       this.pending.set(id, {
         resolve: (value) => resolveCall(value as T),
         reject: rejectCall,
@@ -324,7 +324,7 @@ export class SidecarManager extends EventEmitter {
           }
         }
       })
-    })
+    }).finally(() => signal?.removeEventListener('abort', abort))
   }
 
   async status(): Promise<NodeStatus> {
@@ -366,18 +366,6 @@ export class SidecarManager extends EventEmitter {
     return res
   }
 
-  async connect(params: ConnectParams): Promise<TunnelStatus> {
-    const res = await this.call<TunnelStatus>('connect', params, 15_000)
-    await this.refreshStatusQuietly()
-    return res
-  }
-
-  async disconnect(params: DisconnectParams): Promise<void> {
-    if (!this.isProcessRunning()) return
-    await this.call('disconnect', params, 10_000)
-    await this.refreshStatusQuietly()
-  }
-
   async ping(target: string): Promise<PingResult> {
     return this.call<PingResult>('ping', { target }, 12_000)
   }
@@ -393,15 +381,12 @@ export class SidecarManager extends EventEmitter {
   }
 
   async dispose(): Promise<void> {
-    this.disposed = true
     const proc = this.proc
+    const shutdown = proc ? this.call('shutdown', undefined, 2_000) : null
+    this.disposed = true
     if (!proc) return
-
     try {
-      await Promise.race([
-        this.call('shutdown', undefined, 2_000),
-        new Promise((r) => setTimeout(r, 2_000)),
-      ])
+      await shutdown
     } catch {
       // Ignore shutdown RPC error if process is already exiting
     }

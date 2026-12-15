@@ -95,31 +95,15 @@ export interface LoginParams {
 export interface ExposeParams {
   targetUrl: string
   preferHttps: boolean
-  pairingCode?: string
+  bridgeKey: string
+  pairingCodeRequired: boolean
 }
 
-export interface ConnectParams {
-  id?: string
-  targetUrl: string
-  localPort?: number
-  insecureSkipVerify?: boolean
-  pairingCode?: string
-}
-
-export interface DisconnectParams {
-  id: string
-}
-
-/** A user-saved remote DSH connection (existing P2P / LAN direct or embedded tsnet), including its persisted pairing code. */
 export interface SavedConnection {
   id: string
   name: string
   mode: ConnectionMode
   targetUrl: string
-  /** Saved pairing code / access token (required for `direct` LAN/existing-P2P connections). */
-  pairingCode: string
-  localPort?: number
-  insecureSkipVerify?: boolean
   createdAt: string
   updatedAt: string
   lastUsedAt?: string
@@ -130,9 +114,6 @@ export interface SaveConnectionInput {
   name: string
   mode: ConnectionMode
   targetUrl: string
-  pairingCode?: string
-  localPort?: number
-  insecureSkipVerify?: boolean
 }
 
 export interface ConnectionTestResult {
@@ -141,13 +122,6 @@ export interface ConnectionTestResult {
   isHttps: boolean
   latencyMs: number
   error?: string
-}
-
-export interface OpenConnectionResult {
-  connection: SavedConnection
-  launchUrl: string
-  tunnel?: TunnelStatus
-  snapshot: TailscaleApiSnapshot
 }
 
 export interface TailscalePluginConfig {
@@ -161,8 +135,12 @@ export interface TailscalePluginConfig {
   autoStart: boolean
   /** Automatically expose local DSH over Tailscale HTTPS/HTTP once logged in. */
   autoExpose: boolean
-  /** Prefer Tailscale automatic HTTPS (:443 via ListenTLS) when available. */
+  /** Require Tailscale HTTPS, never silently downgrade. */
   preferHttps: boolean
+  /** Optional direct HTTPS endpoint bound only on explicit enable. */
+  directOrigin?: string
+  directCertFile?: string
+  directKeyFile?: string
   /** Optional explicit path to the compiled Go sidecar binary. */
   binaryPath?: string
 }
@@ -182,7 +160,8 @@ export interface TailscaleApiSnapshot {
     autoStart: boolean
     autoExpose: boolean
     preferHttps: boolean
-    serverPairingCode: string
+    directOrigin?: string
+    directActive: boolean
   }
   recentLogs: SidecarLogEntry[]
 }
@@ -192,6 +171,7 @@ export interface TailscaleApiSnapshot {
 export type RemoteAuthRequestStatus = 'pending' | 'approved' | 'rejected' | 'expired'
 
 export interface IncomingAuthRequest {
+  peerId: string
   requestId: string
   clientId: string
   clientName: string
@@ -209,8 +189,7 @@ export interface AuthorizedController {
   clientName: string
   clientHost: string
   clientOs: string
-  callbackUrl?: string
-  callbackMode?: ConnectionMode
+  peerId: string
   createdAt: string
   lastSeenAt: string
 }
@@ -243,12 +222,7 @@ export interface RemoteDeviceTree {
   projects: RemoteProjectNode[]
 }
 
-export type RemoteDeviceStatus =
-  | 'disconnected'
-  | 'pending-approval'
-  | 'connected'
-  | 'rejected'
-  | 'error'
+export type RemoteDeviceStatus = 'disconnected' | 'pending-approval' | 'connected' | 'rejected' | 'error'
 
 export interface ConnectedRemoteDevice {
   id: string
@@ -257,9 +231,6 @@ export interface ConnectedRemoteDevice {
   os: string
   mode: ConnectionMode
   targetUrl: string
-  pairingCode?: string
-  tunnelId?: string
-  localBaseUrl?: string
   status: RemoteDeviceStatus
   verificationCode?: string
   requestId?: string
@@ -330,4 +301,3 @@ export interface RemoteControlStateSnapshot {
   authorizedControllers: AuthorizedController[]
   remoteDevices: ConnectedRemoteDevice[]
 }
-

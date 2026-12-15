@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import vm from 'node:vm'
@@ -77,13 +77,13 @@ test('TailscaleService mounts in Cordis, registers /api/tailscale/* routes, and 
     assert.ok(routes.has('/api/tailscale/login'))
     assert.ok(routes.has('/api/tailscale/logout'))
     assert.ok(routes.has('/api/tailscale/expose'))
-    assert.ok(routes.has('/api/tailscale/connect'))
-    assert.ok(routes.has('/api/tailscale/disconnect'))
+    assert.ok(!routes.has('/api/tailscale/connect'))
+    assert.ok(!routes.has('/api/tailscale/disconnect'))
     assert.ok(routes.has('/api/tailscale/ping'))
     assert.ok(routes.has('/api/tailscale/connections/save'))
     assert.ok(routes.has('/api/tailscale/connections/delete'))
     assert.ok(routes.has('/api/tailscale/connections/test'))
-    assert.ok(routes.has('/api/tailscale/connections/open'))
+    assert.ok(!routes.has('/api/tailscale/connections/open'))
     assert.ok(routes.has('/api/tailscale/open-url'))
     assert.ok(routes.has('/api/tailscale/rc/state'))
     assert.ok(routes.has('/api/tailscale/rc/incoming/decide'))
@@ -122,113 +122,32 @@ test('TailscaleService mounts in Cordis, registers /api/tailscale/* routes, and 
     assert.equal(statusJson.data.httpsSetupUrl, TAILSCALE_DNS_SETTINGS_URL)
     assert.deepEqual(statusJson.data.savedConnections, [])
 
-    // Direct LAN/P2P connection requires a pairing code
-    const saveRoute = routes.get('/api/tailscale/connections/save')
-    const missingCodeRes = await saveRoute.fetch(
-      new Request('http://127.0.0.1:3080/api/tailscale/connections/save', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          name: 'Office LAN',
-          mode: 'direct',
-          targetUrl: '192.168.1.50:3080',
-        }),
-      }),
-    )
-    assert.equal(missingCodeRes.status, 400)
-
-    // Spin up a local dummy LAN server to verify test + open routes
-    const lanServer = createServer((_req, res) => {
-      res.writeHead(200)
-      res.end('ok')
-    })
-    await new Promise((r) => lanServer.listen(0, '127.0.0.1', r))
-    const lanPort = lanServer.address().port
-
-    try {
-      // Save direct connection with pairing code
-      const savedRes = await saveRoute.fetch(
-        new Request('http://127.0.0.1:3080/api/tailscale/connections/save', {
+    const post = (path, body) =>
+      routes.get('/api/tailscale/' + path).fetch(
+        new Request('http://localhost/', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            name: 'Office LAN',
-            mode: 'direct',
-            targetUrl: `127.0.0.1:${lanPort}`,
-            pairingCode: 'LAN-PAIR-8899',
-          }),
+          body: JSON.stringify(body),
         }),
       )
-      assert.equal(savedRes.status, 200)
-      const savedJson = await savedRes.json()
-      assert.equal(savedJson.ok, true)
-      const connId = savedJson.data.connection.id
-      assert.equal(savedJson.data.connection.targetUrl, `http://127.0.0.1:${lanPort}`)
-      assert.equal(savedJson.data.connection.pairingCode, 'LAN-PAIR-8899')
-      assert.equal(savedJson.data.snapshot.savedConnections.length, 1)
-
-      // Verify persistence across ConnectionsStore reload
-      const reloadedStore = new ConnectionsStore(join(stateDir, 'connections.json'))
-      await reloadedStore.load()
-      assert.equal(reloadedStore.get(connId)?.pairingCode, 'LAN-PAIR-8899')
-
-      // Test reachability probe
-      const testRoute = routes.get('/api/tailscale/connections/test')
-      const probeRes = await testRoute.fetch(
-        new Request('http://127.0.0.1:3080/api/tailscale/connections/test', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id: connId }),
-        }),
-      )
-      assert.equal(probeRes.status, 200)
-      const probeJson = await probeRes.json()
-      assert.equal(probeJson.data.reachable, true)
-      assert.equal(probeJson.data.status, 200)
-      assert.equal(probeJson.data.isHttps, false)
-
-      // Open saved direct connection -> attaches saved pairing code as ?token=
-      const openRoute = routes.get('/api/tailscale/connections/open')
-      const openRes = await openRoute.fetch(
-        new Request('http://127.0.0.1:3080/api/tailscale/connections/open', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id: connId }),
-        }),
-      )
-      assert.equal(openRes.status, 200)
-      const openJson = await openRes.json()
-      assert.equal(openJson.data.launchUrl, `http://127.0.0.1:${lanPort}/?token=LAN-PAIR-8899`)
-      assert.ok(openJson.data.connection.lastUsedAt)
-
-      // Delete saved connection
-      const delRoute = routes.get('/api/tailscale/connections/delete')
-      const delRes = await delRoute.fetch(
-        new Request('http://127.0.0.1:3080/api/tailscale/connections/delete', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id: connId }),
-        }),
-      )
-      assert.equal(delRes.status, 200)
-      const delJson = await delRes.json()
-      assert.equal(delJson.data.savedConnections.length, 0)
-    } finally {
-      await new Promise((r) => lanServer.close(r))
+    const address = { name: 'LAN', mode: 'direct', targetUrl: '192.168.1.50:3080' }
+    for (const extra of [
+      { targetUrl: 'http://192.168.1.50:3080' },
+      { targetUrl: 'https://localhost/?token=bad' },
+      { pairingCode: 'secret' },
+      { insecureSkipVerify: true },
+    ]) {
+      assert.equal((await post('connections/save', { ...address, ...extra })).status, 400)
     }
-
-    // Validation check on POST /api/tailscale/connect without targetUrl
-    const connectRoute = routes.get('/api/tailscale/connect')
-    const badRes = await connectRoute.fetch(
-      new Request('http://127.0.0.1:3080/api/tailscale/connect', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({}),
-      }),
-    )
-    assert.equal(badRes.status, 400)
-    const badJson = await badRes.json()
-    assert.equal(badJson.ok, false)
+    const saved = await (await post('connections/save', address)).json()
+    assert.equal(saved.data.connection.targetUrl, 'https://192.168.1.50:3080')
+    assert.doesNotMatch(JSON.stringify(saved), /pairingCode"|serverPairingCode|secret/)
+    const store = new ConnectionsStore(join(stateDir, 'connections.json'))
+    await store.load()
+    assert.equal(store.list().length, 1)
+    assert.equal((await post('expose', { enabled: true, targetUrl: 'http://127.0.0.1:3080' })).status, 400)
+    assert.equal((await post('expose', {})).status, 400)
+    assert.equal((await post('connections/delete', { id: saved.data.connection.id })).status, 200)
   } finally {
     await fork.dispose()
     assert.equal(routes.size, 0, 'All /api/tailscale/* routes must be unregistered on plugin dispose')
@@ -358,32 +277,21 @@ test('RemoteControlHost + RemoteControlClient enforce authorization, sync projec
     getNodeHostname: () => 'dsh-mac-mini',
   })
 
+  await remoteHost.start()
+  const bridge = mockBridge(remoteHost)
   const remoteClient = new RemoteControlClient({
-    filePath: join(clientDir, 'remote-devices.json'),
-    sidecar: {
-      connect: async () => {
-        throw new Error('not used in direct mode test')
-      },
-      disconnect: async () => {},
-    },
+    sidecar: bridge,
     getNodeHostname: () => 'dsh-macbook',
+    retryDelaysMs: [60],
   })
-
   try {
-    await remoteHost.start()
-    await remoteClient.load()
-
-    const origin = remoteHost.getOrigin()
-    assert.ok(origin && origin.startsWith('http://127.0.0.1:'))
-
-    // 1. Unauthenticated /tailscale-rc/tree must reject with 401
-    const unauthRes = await fetch(`${origin}/tailscale-rc/tree`)
+    const origin = 'https://controlled.test'
+    const unauthRes = await fetch(remoteHost.getOrigin() + '/tailscale-rc/v2')
     assert.equal(unauthRes.status, 401)
-
     // 2. Controller requests remote control -> pending-approval with 6-digit verification code
     const pendingDevice = await remoteClient.connectDevice({
       name: 'Mac mini',
-      mode: 'direct',
+      mode: 'tsnet',
       targetUrl: origin,
     })
     assert.equal(pendingDevice.status, 'pending-approval')
@@ -399,7 +307,7 @@ test('RemoteControlHost + RemoteControlClient enforce authorization, sync projec
     assert.equal(remoteHost.getIncomingRequests().length, 0)
     assert.equal(remoteHost.getAuthorizedControllers().length, 1)
 
-    // Wait for controller polling to pick up the one-time grantToken & tree
+    // Wait for signed polling to confirm pairing and fetch the tree
     const deadline = Date.now() + 8_000
     let connectedDevice = null
     while (Date.now() < deadline) {
@@ -455,29 +363,26 @@ test('RemoteControlHost + RemoteControlClient enforce authorization, sync projec
     const outcome = await approvalOutcomePromise
     assert.equal(outcome, 'allowed-once')
 
-    // 5b. Simulate plugin toggle / restart: brand-new RemoteControlClient reloads persisted
-    // grantToken and auto-reconnects without requiring re-authorization!
-    const restartedClient = new RemoteControlClient({
-      filePath: join(clientDir, 'remote-devices.json'),
-      sidecar: {
-        connect: async () => {
-          throw new Error('not used in direct mode test')
-        },
-        disconnect: async () => {},
-      },
-      getNodeHostname: () => 'dsh-macbook',
-    })
-    try {
-      await restartedClient.load()
-      await restartedClient.reconnectSavedDevices('direct')
-      const restored = restartedClient.listDevices().find((d) => d.id === connectedDevice.id)
-      assert.equal(restored?.status, 'connected')
-      assert.equal(restored?.hasGrant, true)
-      assert.equal(restored?.tree?.projects.length, 2)
-    } finally {
-      restartedClient.dispose()
-    }
+    const question = hostCtx.waterfall(
+      { sessionId: 'sess-proj-1' },
+      'user-questions/request',
+      { questions: [{ question: 'Continue?' }] },
+      async () => undefined,
+    )
+    const q = (await remoteClient.getRemoteSession(connectedDevice.id, 'sess-proj-1')).pendingQuestions[0]
+    await remoteClient.answerRemoteQuestion(connectedDevice.id, q.id, { 0: 'Yes' })
+    assert.deepEqual(await question, { answers: { 0: 'Yes' } })
 
+    await assert.rejects(
+      remoteClient.connectDevice({ id: connectedDevice.id, mode: 'tsnet', targetUrl: 'https://other.test' }),
+      /changed/,
+    )
+    bridge.offline = true
+    await assert.rejects(remoteClient.refreshDeviceTree(connectedDevice.id))
+    assert.equal(remoteClient.listDevices()[0].reconnecting, true)
+    bridge.offline = false
+    await waitFor(() => remoteClient.listDevices()[0].status === 'connected')
+    assert.equal((await bridge.post(bridge.last)).status, 401, 'signed replay must fail')
     // 6. Revoking grant on host immediately rejects controller requests
     const grantId = remoteHost.getAuthorizedControllers()[0].id
     assert.equal(await remoteHost.revokeGrant(grantId), true)
@@ -493,202 +398,163 @@ test('RemoteControlHost + RemoteControlClient enforce authorization, sync projec
   }
 })
 
-test('Background exponential-backoff retry and active peer-online broadcast instantly reconnect offline paired devices', async () => {
-  const hostDir = await mkdtemp(join(tmpdir(), 'dsh-rc-bcast-host-'))
-  const ctrlDir = await mkdtemp(join(tmpdir(), 'dsh-rc-bcast-ctrl-'))
-
-  // Front controlled host behind a toggleable local proxy so we can simulate offline -> online on a fixed URL
-  let controlledOnline = true
-  let controlledOrigin = null
-  const gateway = createServer(async (req, res) => {
-    if (!controlledOnline || !controlledOrigin) {
-      res.writeHead(503, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ ok: false, error: 'host offline' }))
-      return
-    }
-    const chunks = []
-    for await (const c of req) chunks.push(c)
-    const bodyBuf = chunks.length > 0 ? Buffer.concat(chunks) : undefined
-    const fwdHeaders = { ...req.headers }
-    delete fwdHeaders.host
-    const up = await fetch(`${controlledOrigin}${req.url}`, {
-      method: req.method,
-      headers: fwdHeaders,
-      ...(bodyBuf && req.method !== 'GET' && req.method !== 'HEAD' ? { body: bodyBuf } : {}),
-    })
-    res.writeHead(up.status, { 'content-type': up.headers.get('content-type') ?? 'application/json' })
-    res.end(Buffer.from(await up.arrayBuffer()))
-  })
-  await new Promise((r) => gateway.listen(0, '127.0.0.1', r))
-  const gatewayOrigin = `http://127.0.0.1:${gateway.address().port}`
-
-  const hostCtx = new Context()
-  const ctrlCtx = new Context()
-
-  const controlledHost = new RemoteControlHost({
-    ctx: hostCtx,
-    grantsFile: join(hostDir, 'remote-grants.json'),
-    getLocalWebOrigin: () => null,
-    getNodeHostname: () => 'dsh-mac-mini',
-  })
-
-  let controllerHost = null
-  let controllerClient = null
-
-  controllerClient = new RemoteControlClient({
-    filePath: join(ctrlDir, 'remote-devices.json'),
-    sidecar: {
-      connect: async () => {
-        throw new Error('not used in direct test')
-      },
-      disconnect: async () => {},
-    },
-    getNodeHostname: () => 'dsh-macbook',
-    getCallbackInfo: () => {
-      const origin = controllerHost?.getOrigin()
-      return origin ? { url: origin, mode: 'direct' } : null
-    },
-    // Long backoff so we prove active broadcast wakes it up immediately, not the timer
-    retryDelaysMs: [60_000],
-    healthCheckIntervalMs: 0,
-  })
-
-  controllerHost = new RemoteControlHost({
-    ctx: ctrlCtx,
-    grantsFile: join(ctrlDir, 'remote-grants.json'),
-    getLocalWebOrigin: () => null,
-    getNodeHostname: () => 'dsh-macbook',
-    onPeerOnlineBroadcast: (payload) => controllerClient.handlePeerOnlineBroadcast(payload),
-  })
-
-  try {
-    await controlledHost.start()
-    controlledOrigin = controlledHost.getOrigin()
-    await controllerHost.start()
-    await controllerClient.load()
-
-    // 1. Pair controller -> controlled host via fixed gateway URL
-    const pending = await controllerClient.connectDevice({
-      name: 'Mac mini',
-      mode: 'direct',
-      targetUrl: gatewayOrigin,
-    })
-    const incoming = controlledHost.getIncomingRequests()
-    assert.equal(incoming.length, 1)
-    await controlledHost.decideIncomingRequest(incoming[0].requestId, true)
-
-    // Wait for controller to become connected and verify controlled host recorded controller's callbackUrl
-    let connected = null
-    const pairDeadline = Date.now() + 8_000
-    while (Date.now() < pairDeadline) {
-      const dev = controllerClient.listDevices().find((d) => d.id === pending.id)
-      if (dev?.status === 'connected') {
-        connected = dev
-        break
-      }
-      await new Promise((r) => setTimeout(r, 120))
-    }
-    assert.ok(connected)
-    const grants = controlledHost.getAuthorizedControllers()
-    assert.equal(grants[0].callbackUrl, controllerHost.getOrigin())
-    assert.equal(grants[0].callbackMode, 'direct')
-
-    // 2. Spoofed peer/online broadcast with invalid grantProof must be rejected with 401
-    const spoofRes = await fetch(`${controllerHost.getOrigin()}/tailscale-rc/peer/online`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ grantProof: '0'.repeat(64) }),
-    })
-    assert.equal(spoofRes.status, 401)
-
-    // 3. Simulate controlled host offline, then controller restarts -> enters reconnecting state with 60s backoff
-    controlledOnline = false
-    controllerClient.dispose()
-    controllerClient = new RemoteControlClient({
-      filePath: join(ctrlDir, 'remote-devices.json'),
-      sidecar: {
-        connect: async () => {
-          throw new Error('not used')
-        },
-        disconnect: async () => {},
-      },
-      getNodeHostname: () => 'dsh-macbook',
-      getCallbackInfo: () => ({ url: controllerHost.getOrigin(), mode: 'direct' }),
-      retryDelaysMs: [60_000],
-      healthCheckIntervalMs: 0,
-    })
-    await controllerClient.load()
-    await controllerClient.reconnectSavedDevices('direct')
-
-    const offlineDev = controllerClient.listDevices().find((d) => d.id === pending.id)
-    assert.equal(offlineDev?.status, 'disconnected')
-    assert.equal(offlineDev?.reconnecting, true)
-
-    // 4. Controlled host comes back online and broadcasts -> controller instantly wakes up and reconnects!
-    controlledOnline = true
-    const bcast = await controlledHost.broadcastOnline(['direct'])
-    assert.equal(bcast.attempted, 1)
-    assert.equal(bcast.delivered, 1)
-
-    const wakeDeadline = Date.now() + 3_000
-    let reconnected = null
-    while (Date.now() < wakeDeadline) {
-      const dev = controllerClient.listDevices().find((d) => d.id === pending.id)
-      if (dev?.status === 'connected') {
-        reconnected = dev
-        break
-      }
-      await new Promise((r) => setTimeout(r, 50))
-    }
-    assert.ok(reconnected, 'Expected active online broadcast to wake controller and reconnect immediately')
-    assert.equal(reconnected.reconnecting, undefined)
-
-    // 5. Also verify short exponential-backoff background retry succeeds without broadcast
-    controlledOnline = false
-    const backoffClient = new RemoteControlClient({
-      filePath: join(ctrlDir, 'remote-devices.json'),
-      sidecar: {
-        connect: async () => {
-          throw new Error('not used')
-        },
-        disconnect: async () => {},
-      },
-      getNodeHostname: () => 'dsh-macbook',
-      retryDelaysMs: [120, 200],
-      healthCheckIntervalMs: 0,
-    })
-    try {
-      await backoffClient.load()
-      await backoffClient.reconnectSavedDevices('direct')
-      assert.equal(backoffClient.listDevices()[0]?.reconnecting, true)
-
-      // Flip host online after 80ms -> background retry timer should reconnect automatically!
-      setTimeout(() => {
-        controlledOnline = true
-      }, 80)
-
-      const retryDeadline = Date.now() + 3_000
-      let retried = null
-      while (Date.now() < retryDeadline) {
-        const dev = backoffClient.listDevices()[0]
-        if (dev?.status === 'connected') {
-          retried = dev
-          break
-        }
-        await new Promise((r) => setTimeout(r, 40))
-      }
-      assert.ok(retried, 'Expected background backoff timer to reconnect once remote host came online')
-    } finally {
-      backoffClient.dispose()
-    }
-  } finally {
-    controllerClient.dispose()
-    await controllerHost.dispose()
-    await controlledHost.dispose()
-    await new Promise((r) => gateway.close(r))
-    await rm(hostDir, { recursive: true, force: true })
-    await rm(ctrlDir, { recursive: true, force: true })
+async function waitFor(check) {
+  for (let i = 0; i < 80; i++) {
+    if (check()) return
+    await new Promise((resolve) => setTimeout(resolve, 50))
   }
+  assert.fail('timed out')
+}
+
+function mockBridge(host, code = '') {
+  const key = host.enableBridge(code)
+  return {
+    offline: false,
+    async post(body, peer = 'node-controller') {
+      const r = await fetch(host.getOrigin() + '/tailscale-rc/v2', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          connection: 'close',
+          'x-dsh-bridge': key,
+          'x-dsh-peer': peer,
+        },
+        body,
+      })
+      return { peerId: 'node-controlled', status: r.status, body: await r.json() }
+    },
+    async call(method, params) {
+      assert.equal(method, 'remoteCall')
+      if (this.offline) throw new Error('offline')
+      this.last = params.body
+      if (JSON.parse(params.body).message.includes('grantId')) assert.equal(params.peerId, 'node-controlled')
+      return this.post(params.body)
+    },
+  }
+}
+
+function signer() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  return (args) => {
+    const message = JSON.stringify({
+      protocol: 'dsh-rc-v2',
+      nonce: randomUUID().replaceAll('-', ''),
+      time: Date.now(),
+      publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64url'),
+      ...args,
+    })
+    return JSON.stringify({
+      message,
+      signature: sign(null, Buffer.from(message), privateKey).toString('base64url'),
+    })
+  }
+}
+
+test('Only the pairing key on the verified node can use the grant', async (t) => {
+  const h = new RemoteControlHost({ ctx: new Context(), getNodeHostname: () => 'host' })
+  await h.start()
+  t.after(() => h.dispose())
+  const code = 'unit-test-pairing-code'
+  const b = mockBridge(h, code)
+  const a = signer(),
+    other = signer()
+  assert.equal((await b.post(a({ action: 'pair' }))).status, 401)
+  assert.equal((await b.post(a({ action: 'pair', code, time: 0 }))).status, 401)
+  const pending = await b.post(a({ action: 'pair', code }))
+  assert.equal(pending.status, 200)
+  const { requestId } = pending.body.data
+  await h.decideIncomingRequest(requestId, true)
+  const poll = { action: 'poll', requestId }
+  assert.equal((await b.post(other(poll))).status, 401)
+  assert.equal((await b.post(a(poll), 'wrong-node')).status, 401)
+  const { grantId, epoch } = (await b.post(a(poll))).body.data
+  const op = { action: 'tree', grantId, epoch }
+  assert.equal((await b.post(other(op))).status, 401)
+  assert.equal((await b.post(a(op), 'wrong-node')).status, 401)
+  assert.equal((await b.post(a(op).replace('tree', 'create'))).status, 401)
+  assert.equal((await b.post(a(op))).status, 200)
+  assert.equal((await b.post(a({ action: 'unpair', grantId, epoch }))).status, 200)
+  assert.equal((await b.post(a(op))).status, 401)
+  assert.equal((await b.post(a(poll))).status, 401)
+  for (let i = 0; i < 3; i++) await b.post(a({ action: 'pair', code }))
+  assert.equal((await b.post(a({ action: 'pair', code }))).status, 429)
+  h.disableBridge()
+  assert.equal((await b.post(a({ action: 'pair', code }))).status, 401)
+})
+
+test('Disconnect retains a pairing until explicit removal', async (t) => {
+  const h = new RemoteControlHost({ ctx: new Context(), getNodeHostname: () => 'host' })
+  await h.start()
+  const b = mockBridge(h)
+  const c = new RemoteControlClient({ sidecar: b, getNodeHostname: () => 'controller', retryDelaysMs: [50] })
+  t.after(async () => {
+    c.dispose()
+    await h.dispose()
+  })
+  const first = await c.connectDevice({ mode: 'tsnet', targetUrl: 'https://controlled.test' })
+  await c.disconnectDevice(first.id)
+  assert.equal(h.getIncomingRequests().length, 0)
+  const d = await c.connectDevice({ mode: 'tsnet', targetUrl: 'https://controlled.test' })
+  await h.decideIncomingRequest(d.requestId, true)
+  await waitFor(() => c.listDevices()[0].status === 'connected')
+  await c.disconnectDevice(d.id)
+  assert.equal(h.getAuthorizedControllers().length, 1)
+  await assert.rejects(c.getRemoteSession(d.id, 'session'), /disconnected/)
+  assert.equal(c.listDevices()[0].hasGrant, true)
+  assert.equal(c.listDevices()[0].tree, undefined)
+  assert.equal((await c.refreshDeviceTree(d.id)).status, 'connected')
+  await c.removeDevice(d.id)
+  assert.equal(h.getAuthorizedControllers().length, 0)
+  assert.equal(c.listDevices().length, 0)
+})
+
+test('Manual stop overrides automatic exposure and legacy secrets are retired', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'dsh-security-'))
+  t.after(() => rm(stateDir, { recursive: true, force: true }))
+  const ctx = new Context()
+  const svc = new TailscaleService(ctx, { stateDir, autoExpose: true })
+  await svc.remoteHost.start()
+  t.after(() => svc.remoteHost.dispose())
+  const state = { backendState: 'Running', peers: [], tunnels: [], expose: { active: false } }
+  let starts = 0
+  svc.sidecar.status = async () => state
+  svc.sidecar.expose = async () => {
+    starts++
+    return { active: true }
+  }
+  svc.sidecar.unexpose = async () => {
+    svc.sidecar.emit('state', state)
+    return state.expose
+  }
+  await svc.unexpose()
+  await svc.lifecycle
+  assert.equal(starts, 0)
+  assert.equal(JSON.parse(await readFile(join(stateDir, 'settings.json'))).autoExpose, false)
+  assert.equal(svc.effectiveAutoExpose(), false)
+  await writeFile(
+    join(stateDir, 'remote-grants.json'),
+    JSON.stringify({ version: 1, grants: [{ token: 'old-secret' }] }),
+  )
+  await writeFile(
+    join(stateDir, 'remote-devices.json'),
+    JSON.stringify({
+      version: 1,
+      devices: [
+        {
+          mode: 'direct',
+          name: 'LAN',
+          targetUrl: 'http://192.168.1.10:8443',
+          grantToken: 'old-secret',
+          pairingCode: 'old-code',
+        },
+      ],
+    }),
+  )
+  await svc.retireLegacyCredentials()
+  const addresses = await readFile(join(stateDir, 'connections.json'), 'utf8')
+  assert.doesNotMatch(addresses, /old-secret|old-code/)
+  assert.equal(JSON.parse(addresses).connections[0].targetUrl, 'https://192.168.1.10:8443')
+  assert.doesNotMatch(await readFile(join(stateDir, 'remote-grants.json'), 'utf8'), /old-secret/)
 })
 
 test('lib/client.js conforms to DSH window.__ModuleLoader__.load contract', async () => {
@@ -729,7 +595,8 @@ test('lib/client.js conforms to DSH window.__ModuleLoader__.load contract', asyn
         useSyncExternalStore: (_sub, getSnap) => getSnap(),
       }
     }
-    if (spec === 'react/jsx-runtime') return { jsx: () => null, jsxs: () => null, Fragment: Symbol('Fragment') }
+    if (spec === 'react/jsx-runtime')
+      return { jsx: () => null, jsxs: () => null, Fragment: Symbol('Fragment') }
     return {}
   })
   assert.deepEqual([...requiredSpecs].sort(), ['react', 'react/jsx-runtime'])
@@ -759,4 +626,301 @@ test('lib/client.js conforms to DSH window.__ModuleLoader__.load contract', asyn
     'shell.overlay:tailscale-remote-auth',
     'sidebar.footer.action:tailscale-remote-devices',
   ])
+})
+
+test('LAN uses validated TLS and an independent pairing code', async (t) => {
+  const tls = await import('node:tls')
+  const { execFileSync } = await import('node:child_process')
+  const { createServer } = await import('node:net')
+  if (!tls.setDefaultCACertificates) return t.skip('needs Node TLS test trust store support')
+  try {
+    execFileSync('openssl', ['version'])
+  } catch {
+    return t.skip('needs openssl for a temporary certificate')
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-tls-test-'))
+  const keyFile = join(dir, 'test.key')
+  const certFile = join(dir, 'test.crt')
+  const config = join(dir, 'test.cnf')
+  const defaults = tls.getCACertificates()
+  const forks = new Map()
+  const mount = async (name, config = {}) => {
+    const ctx = new Context()
+    ctx.provide('connection')
+    ctx.set('connection', { fetch: { register: () => () => {} } })
+    const fork = ctx.plugin(TailscaleService, { stateDir: join(dir, name), ...config })
+    forks.set(name, fork)
+    await fork.await()
+    return ctx.get('tailscale')
+  }
+  const unload = async () => {
+    for (const fork of forks.values()) await fork.dispose()
+    forks.clear()
+  }
+  t.after(async () => {
+    await unload()
+    tls.setDefaultCACertificates(defaults)
+    await rm(dir, { recursive: true, force: true })
+  })
+  await writeFile(
+    config,
+    '[req]\nprompt=no\ndistinguished_name=name\nx509_extensions=ext\n[name]\nCN=localhost\n[ext]\nsubjectAltName=IP:127.0.0.1\n',
+  )
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '1',
+      '-config',
+      config,
+      '-keyout',
+      keyFile,
+      '-out',
+      certFile,
+    ],
+    { stdio: 'ignore' },
+  )
+  const socket = createServer()
+  await new Promise((resolve) => socket.listen(0, '127.0.0.1', resolve))
+  const origin = 'https://127.0.0.1:' + socket.address().port
+  await new Promise((resolve) => socket.close(resolve))
+  const pairingCode = randomUUID()
+  const target = { mode: 'direct', targetUrl: origin, pairingCode }
+  const hostConfig = { directOrigin: origin, directCertFile: certFile, directKeyFile: keyFile }
+  const host = await mount('host', hostConfig)
+  const h = host.remoteHost
+  const c = (await mount('client')).remoteClient
+  await host.directListener(true, pairingCode)
+  await assert.rejects(c.connectDevice({ ...target, targetUrl: origin.replace('https:', 'http:') }), /HTTPS/)
+  await assert.rejects(c.connectDevice(target), /fetch failed/)
+  tls.setDefaultCACertificates([...defaults, await readFile(certFile, 'utf8')])
+  await assert.rejects(c.connectDevice({ ...target, pairingCode: randomUUID() }), /rejected/)
+  assert.equal(h.getIncomingRequests().length, 0)
+  const d = await c.connectDevice(target)
+  assert.equal(h.getIncomingRequests()[0].peerId, 'direct:127.0.0.1')
+  await h.decideIncomingRequest(d.requestId, true)
+  await waitFor(() => c.listDevices()[0].status === 'connected')
+  assert.ok(!JSON.stringify(c.listDevices()).includes(pairingCode))
+  await host.directListener(false, '')
+  assert.equal(h.getAuthorizedControllers().length, 1)
+  await host.directListener(true, randomUUID())
+  assert.equal((await c.connectDevice({ mode: 'direct', targetUrl: origin })).status, 'connected')
+  assert.equal(h.getIncomingRequests().length, 0)
+  await unload()
+  const restored = await mount('host', hostConfig)
+  assert.equal(restored.remoteHost.directActive, true)
+  const client = (await mount('client')).remoteClient
+  await waitFor(() => client.listDevices()[0]?.status === 'connected')
+  assert.equal(client.listDevices()[0].id, d.id)
+  assert.equal(restored.remoteHost.getIncomingRequests().length, 0)
+  await client.removeDevice(d.id)
+  assert.equal(restored.remoteHost.getAuthorizedControllers().length, 0)
+  await restored.directListener(false, '')
+  await unload()
+  const stopped = await mount('host', hostConfig)
+  assert.equal(stopped.remoteHost.directActive, false)
+  assert.equal(stopped.remoteHost.getAuthorizedControllers().length, 0)
+  assert.deepEqual((await mount('client')).remoteClient.listDevices(), [])
+})
+
+test('Only pending requests expire, approvals remain valid until revoked', async (t) => {
+  const h = new RemoteControlHost({ ctx: new Context(), getNodeHostname: () => 'host' })
+  await h.start()
+  t.after(() => h.dispose())
+  const bridge = mockBridge(h)
+  const key = signer()
+  const post = async (action) => bridge.post(key(action))
+  const pair = async () => (await post({ action: 'pair' })).body.data.requestId
+  const old = await pair()
+  h.pendingAuth.get(old).expiresAt = new Date(0).toISOString()
+  await assert.rejects(h.decideIncomingRequest(old, true), /expired/)
+  const rejected = await pair()
+  await h.decideIncomingRequest(rejected, false)
+  assert.equal((await post({ action: 'poll', requestId: rejected })).body.data.status, 'rejected')
+  assert.equal(h.getAuthorizedControllers().length, 0)
+  const id = await pair()
+  await h.decideIncomingRequest(id, true)
+  const grantId = h.getAuthorizedControllers()[0].id
+  h.grants.get(grantId).createdAt = new Date(0).toISOString()
+  h.pendingAuth.clear()
+  const { epoch } = (await post({ action: 'poll', requestId: id })).body.data
+  assert.equal((await post({ action: 'tree', grantId, epoch })).status, 200)
+  assert.equal(h.getAuthorizedControllers()[0].expiresAt, undefined)
+})
+
+test('Pairing survives approval during shutdown, both restarts, transient failures and pause. Revocation persists', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-trust-'))
+  const hostDir = join(root, 'host')
+  const clientDir = join(root, 'client')
+  let h, c, b
+  const restartHost = async () => {
+    await h?.dispose()
+    h = new TailscaleService(new Context(), { stateDir: hostDir }).remoteHost
+    await h.start()
+    b = mockBridge(h)
+  }
+  const restartClient = () => {
+    c?.dispose()
+    const svc = new TailscaleService(new Context(), { stateDir: clientDir })
+    svc.tsnetRunning = true
+    svc.sidecar.call = (...args) => b.call(...args)
+    c = svc.remoteClient
+    c.load()
+  }
+  t.after(async () => {
+    c?.dispose()
+    await h?.dispose()
+    await rm(root, { recursive: true, force: true })
+  })
+  await restartHost()
+  restartClient()
+  const target = { mode: 'tsnet', targetUrl: 'https://controlled.test' }
+  const { id, requestId } = await c.connectDevice(target)
+  await h.decideIncomingRequest(requestId, true)
+  const original = h.getAuthorizedControllers()[0]
+  c.dispose()
+  await restartHost()
+  restartClient()
+  await waitFor(() => c.listDevices()[0]?.status === 'connected')
+  assert.equal(c.listDevices()[0].id, id)
+  assert.equal(h.getAuthorizedControllers()[0].clientId, original.clientId)
+  assert.equal(h.getIncomingRequests().length, 0)
+  const previous = b.last
+  for (const dir of [hostDir, clientDir]) {
+    const path = join(dir, 'pairing', 'trust.enc')
+    const key = join(dir, 'pairing', 'local.key')
+    const data = await readFile(path)
+    assert.equal(data.includes(original.id), false)
+    assert.equal(data.includes('controlled.test'), false)
+    assert.equal(data.includes('privateKey'), false)
+    if (process.platform !== 'win32') {
+      assert.equal((await stat(path)).mode & 0o077, 0)
+      assert.equal((await stat(key)).mode & 0o077, 0)
+    }
+  }
+  await restartHost()
+  assert.equal((await b.post(previous)).status, 409)
+  assert.equal((await c.refreshDeviceTree(id)).status, 'connected')
+  const post = b.post
+  b.post = async () => ({ peerId: 'node-controlled', status: 401, body: { ok: false } })
+  await assert.rejects(c.refreshDeviceTree(id), /401/)
+  assert.equal(c.listDevices()[0].hasGrant, true)
+  b.post = post
+  restartClient()
+  await waitFor(() => c.listDevices()[0]?.status === 'connected')
+  await c.disconnectDevice(id)
+  b.last = undefined
+  restartClient()
+  assert.equal(c.listDevices()[0].status, 'disconnected')
+  assert.equal(c.listDevices()[0].hasGrant, true)
+  assert.equal(b.last, undefined)
+  assert.equal((await c.connectDevice(target)).status, 'connected')
+  assert.equal(h.getIncomingRequests().length, 0)
+  await h.revokeGrant(original.id)
+  await restartHost()
+  assert.deepEqual(h.getAuthorizedControllers(), [])
+  await assert.rejects(c.refreshDeviceTree(id), /revoked/)
+  restartClient()
+  assert.deepEqual(c.listDevices(), [])
+})
+
+test('A protected listener resumes with its previous pairing code until explicitly stopped', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'dsh-resume-'))
+  const state = { backendState: 'Running', peers: [], expose: { active: false } }
+  const code = randomUUID()
+  let svc,
+    starts = 0
+  const restart = async () => {
+    await svc?.remoteHost.dispose()
+    svc = new TailscaleService(new Context(), { stateDir })
+    await svc.loadPreferences()
+    await svc.remoteHost.start()
+    svc.sidecar.status = async () => state
+    svc.sidecar.expose = async (opts) => {
+      assert.equal(opts.pairingCodeRequired, true)
+      assert.equal(opts.preferHttps, true)
+      starts++
+    }
+    svc.sidecar.unexpose = async () => state.expose
+    svc.sidecar.emit('state', state)
+    await svc.lifecycle
+  }
+  t.after(async () => {
+    await svc?.remoteHost.dispose()
+    await rm(stateDir, { recursive: true, force: true })
+  })
+  await restart()
+  assert.equal(starts, 0)
+  await svc.expose({ pairingCode: code })
+  assert.equal(starts, 1)
+  await restart()
+  assert.equal(starts, 2)
+  assert.equal(svc.remoteHost.pairingCode, code)
+  assert.ok(!(await readFile(join(stateDir, 'settings.json'))).includes(code))
+  await svc.unexpose()
+  await restart()
+  assert.equal(starts, 2)
+  const path = join(stateDir, 'pairing', 'trust.enc')
+  const data = await readFile(path)
+  data[data.length - 1] ^= 1
+  await writeFile(path, data)
+  assert.throws(() => new TailscaleService(new Context(), { stateDir }))
+  assert.deepEqual(await readFile(path), data)
+})
+
+test('Heartbeat tolerates a single transient blip before disconnecting and reconnects immediately on peer online', async (t) => {
+  const host = new RemoteControlHost({ ctx: new Context(), getNodeHostname: () => 'host' })
+  await host.start()
+  const bridge = mockBridge(host)
+  let dropCalls = 0
+  let alwaysDrop = false
+  const sidecar = {
+    call: async (...args) => {
+      if (alwaysDrop || dropCalls > 0) {
+        if (dropCalls > 0) dropCalls--
+        throw new Error('transient network blip')
+      }
+      return bridge.call(...args)
+    },
+  }
+  const client = new RemoteControlClient({
+    sidecar,
+    getNodeHostname: () => 'ctrl',
+    isTsnetRunning: () => true,
+    healthCheckIntervalMs: 80,
+    retryDelaysMs: [80, 5000],
+    missedChecksBeforeDisconnect: 2,
+  })
+  t.after(async () => {
+    client.dispose()
+    await host.dispose()
+  })
+
+  const { id, requestId } = await client.connectDevice({ mode: 'tsnet', targetUrl: 'https://controlled.test' })
+  await host.decideIncomingRequest(requestId, true)
+  await waitFor(() => client.listDevices()[0]?.status === 'connected')
+  const syncedBefore = client.listDevices()[0].lastSyncedAt
+
+  // 1. Single transient blip during background heartbeat -> remains connected with tree preserved!
+  dropCalls = 1
+  await new Promise((r) => setTimeout(r, 110))
+  assert.equal(client.listDevices()[0].status, 'connected')
+  assert.ok(client.listDevices()[0].tree)
+  await waitFor(() => client.listDevices()[0].lastSyncedAt !== syncedBefore)
+  assert.equal(client.listDevices()[0].status, 'connected')
+
+  // 2. Sustained outage (2 consecutive failures) -> transitions to disconnected + reconnecting
+  alwaysDrop = true
+  await waitFor(() => client.listDevices()[0]?.status === 'disconnected' && client.listDevices()[0]?.reconnecting)
+
+  // 3. Peer comes back online -> notifyPeersOnline wakes immediately without waiting for long backoff!
+  alwaysDrop = false
+  client.notifyPeersOnline(['node-controlled'])
+  await waitFor(() => client.listDevices()[0]?.status === 'connected')
+  assert.equal(client.listDevices()[0].reconnecting, undefined)
 })

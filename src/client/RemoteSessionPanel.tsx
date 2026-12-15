@@ -6,11 +6,7 @@ import type {
   RemoteSessionEventItem,
 } from '../types.js'
 import { tailscaleApi } from './api.js'
-import {
-  refreshRcState,
-  returnToLocalConversation,
-  useRemoteControlStore,
-} from './remote-store.js'
+import { refreshRcState, returnToLocalConversation, useRemoteControlStore } from './remote-store.js'
 
 function extractMessageText(data: unknown): {
   text: string
@@ -38,7 +34,10 @@ function extractMessageText(data: unknown): {
       const type = String(block.type ?? '')
       if (type === 'text' && typeof block.text === 'string') {
         texts.push(block.text)
-      } else if ((type === 'thinking' || type === 'reasoning') && typeof (block.thinking ?? block.text) === 'string') {
+      } else if (
+        (type === 'thinking' || type === 'reasoning') &&
+        typeof (block.thinking ?? block.text) === 'string'
+      ) {
         thinkings.push(String(block.thinking ?? block.text))
       } else if (type === 'tool_use' || type === 'tool-call' || type === 'tool_call') {
         toolCalls.push({
@@ -225,9 +224,7 @@ function QuestionCard({
                   <button
                     key={opt.label}
                     type="button"
-                    className={
-                      answers[key] === opt.label ? 'dsh-ts-btn dsh-ts-btn-primary' : 'dsh-ts-btn'
-                    }
+                    className={answers[key] === opt.label ? 'dsh-ts-btn dsh-ts-btn-primary' : 'dsh-ts-btn'}
                     onClick={() => setAnswers((prev) => ({ ...prev, [key]: opt.label }))}
                   >
                     {opt.label}
@@ -261,16 +258,49 @@ function QuestionCard({
 
 export function RemoteSessionPanel() {
   const { rc, active } = useRemoteControlStore()
+  const device = rc?.remoteDevices.find((d) => d.id === active?.deviceId)
+  if (!active || device?.status !== 'connected') {
+    return (
+      <div className="dsh-ts-rc-empty">
+        <p>
+          {device?.reconnecting
+            ? `远端设备「${device.name}」暂时离线，正在后台自动重连…`
+            : '未连接远端会话，请从左侧远程设备列表选择或重新连接。'}
+        </p>
+        <button type="button" className="dsh-ts-btn" onClick={returnToLocalConversation}>
+          返回本地会话
+        </button>
+      </div>
+    )
+  }
+  return (
+    <ConnectedSession key={JSON.stringify([device.id, active.sessionId])} device={device} active={active} />
+  )
+}
+
+function ConnectedSession({
+  device,
+  active,
+}: {
+  device: import('../types.js').ConnectedRemoteDevice
+  active: import('./remote-store.js').ActiveRemoteSelection
+}) {
   const [detail, setDetail] = useState<RemoteSessionDetail | null>(null)
   const [promptText, setPromptText] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
 
-  const device = rc?.remoteDevices.find((d) => d.id === active?.deviceId) ?? null
+  const live = useRef(true)
+  useEffect(() => {
+    live.current = true
+    return () => {
+      live.current = false
+    }
+  }, [])
 
   const loadSession = useCallback(async () => {
-    if (!active) return
+    if (!live.current) return
     try {
       const next = await tailscaleApi.getRemoteSession(active.deviceId, active.sessionId)
       setDetail(next)
@@ -288,14 +318,17 @@ export function RemoteSessionPanel() {
 
   // Poll faster when running or waiting for approval so streamed messages & approvals stay live
   useEffect(() => {
-    if (!active) return
+    if (!live.current) return
     const fast =
       detail?.running ||
       (detail?.pendingApprovals.length ?? 0) > 0 ||
       (detail?.pendingQuestions.length ?? 0) > 0
-    const timer = window.setInterval(() => {
-      void loadSession()
-    }, fast ? 1200 : 3000)
+    const timer = window.setInterval(
+      () => {
+        void loadSession()
+      },
+      fast ? 1200 : 3000,
+    )
     return () => window.clearInterval(timer)
   }, [active, detail?.running, detail?.pendingApprovals.length, detail?.pendingQuestions.length, loadSession])
 
@@ -323,7 +356,7 @@ export function RemoteSessionPanel() {
   }, [active, promptText, loadSession])
 
   const handleCancel = useCallback(async () => {
-    if (!active) return
+    if (!live.current) return
     setBusy(true)
     try {
       await tailscaleApi.cancelRemoteSession(active.deviceId, active.sessionId)
@@ -337,7 +370,7 @@ export function RemoteSessionPanel() {
 
   const handleDecideApproval = useCallback(
     async (approvalId: string, decision: 'allowed-once' | 'rejected') => {
-      if (!active) return
+      if (!live.current) return
       setBusy(true)
       try {
         await tailscaleApi.decideRemoteApproval(active.deviceId, approvalId, decision)
@@ -354,7 +387,7 @@ export function RemoteSessionPanel() {
 
   const handleAnswerQuestion = useCallback(
     async (questionId: string, answers: Record<string, string | string[]>) => {
-      if (!active) return
+      if (!live.current) return
       setBusy(true)
       try {
         await tailscaleApi.answerRemoteQuestion(active.deviceId, questionId, answers)
@@ -368,17 +401,6 @@ export function RemoteSessionPanel() {
     },
     [active, loadSession],
   )
-
-  if (!active || !device) {
-    return (
-      <div className="dsh-ts-rc-empty">
-        <p>请从左侧远程设备列表中选择一个项目会话。</p>
-        <button type="button" className="dsh-ts-btn" onClick={returnToLocalConversation}>
-          返回本地会话
-        </button>
-      </div>
-    )
-  }
 
   return (
     <div className="dsh-ts-rc-panel">

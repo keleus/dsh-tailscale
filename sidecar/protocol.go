@@ -41,21 +41,10 @@ type LoginParams struct {
 }
 
 type ExposeParams struct {
-	TargetURL   string `json:"targetUrl"`
-	PreferHTTPS bool   `json:"preferHttps"`
-	PairingCode string `json:"pairingCode,omitempty"`
-}
-
-type ConnectParams struct {
-	ID                 string `json:"id,omitempty"`
-	TargetURL          string `json:"targetUrl"`
-	LocalPort          int    `json:"localPort,omitempty"`
-	InsecureSkipVerify bool   `json:"insecureSkipVerify,omitempty"`
-	PairingCode        string `json:"pairingCode,omitempty"`
-}
-
-type DisconnectParams struct {
-	ID string `json:"id"`
+	TargetURL           string `json:"targetUrl"`
+	PreferHTTPS         bool   `json:"preferHttps"`
+	BridgeKey           string
+	PairingCodeRequired bool
 }
 
 type PingParams struct {
