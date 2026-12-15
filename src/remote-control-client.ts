@@ -2,7 +2,15 @@ import type { PairingStore } from './pairing-store.js'
 import { randomUUID } from 'node:crypto'
 import { hostname, platform } from 'node:os'
 import { normalizeTargetUrl, isTailnetPeerOrigin } from './connections-store.js'
-import { encodeCall, endpoint, restoreIdentity, newIdentity, responseLimit } from './rc-protocol.js'
+import {
+  encodeCall,
+  endpoint,
+  isValidPairingCode,
+  newIdentity,
+  normalizePairingCode,
+  responseLimit,
+  restoreIdentity,
+} from './rc-protocol.js'
 import type { SidecarManager } from './sidecar-manager.js'
 import type { ConnectedRemoteDevice, ConnectionMode, RemoteDeviceTree, RemoteSessionDetail } from './types.js'
 
@@ -238,9 +246,9 @@ export class RemoteControlClient {
       throw new Error('Device target changed. Pair as a new device.')
     }
     if (previous?.grantId && !previous.abort.signal.aborted) return this.refreshDeviceTree(previous.view.id)
-    const code = params.pairingCode?.trim()
-    if ((mode === 'direct' && !code) || (code && (code.length < 16 || code.length > 128)))
-      throw new Error('Use a 16–128 character pairing code')
+    const code = normalizePairingCode(params.pairingCode ?? '')
+    if ((mode === 'direct' && !code) || (code && !isValidPairingCode(code)))
+      throw new Error('Use an 8-digit (or 8–128 character) pairing code')
     if (previous?.view.status === 'pending-approval') return { ...previous.view }
     if (previous) this.stop(previous)
     const name = new URL(targetUrl).hostname

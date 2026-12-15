@@ -29,8 +29,20 @@ function formatBackendState(state: string, t: TailscaleSettingsProps['t']): { la
 }
 
 function generateRandomPairingCode(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(16))
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  // Generate an easy-to-type 8-digit numeric code formatted as XXXX-XXXX (unbiased rejection sampling)
+  const limit = Math.floor(0x1_0000_0000 / 100_000_000) * 100_000_000
+  const buf = new Uint32Array(1)
+  let n = 0
+  do {
+    crypto.getRandomValues(buf)
+    n = buf[0]!
+  } while (n >= limit)
+  const digits = String(n % 100_000_000).padStart(8, '0')
+  return `${digits.slice(0, 4)}-${digits.slice(4)}`
+}
+
+function normalizedCodeLength(raw: string): number {
+  return raw.replace(/[\s-]+/g, '').length
 }
 
 function looksLikeTailnetPeerOrigin(raw: string): boolean {
@@ -618,9 +630,10 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
                     {!paired && (
                       <input
                         className="dsh-ts-input"
-                        type="password"
+                        type="text"
+                        inputMode="numeric"
                         autoComplete="off"
-                        placeholder={conn.mode === 'direct' ? '配对码（必填）' : '配对码（如有）'}
+                        placeholder={conn.mode === 'direct' ? '8 位数字配对码（必填，如 4829-1735）' : '8 位数字配对码（可选）'}
                         value={codes[conn.targetUrl] ?? ''}
                         onChange={(e) => setCodes({ ...codes, [conn.targetUrl]: e.target.value })}
                       />
@@ -905,7 +918,8 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
           <label className="dsh-ts-field">
             <span className="dsh-ts-label">{t('serverPairingCodeLabel')}</span>
             <input
-              type="password"
+              type="text"
+              inputMode="numeric"
               autoComplete="off"
               className="dsh-ts-input"
               value={serverPairingCode}
@@ -942,10 +956,11 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             <input
               className="dsh-ts-input"
               autoComplete="off"
-              type="password"
+              type="text"
+              inputMode="numeric"
               value={directCode}
               disabled={snapshot.config.directActive}
-              placeholder="独立配对码（至少 16 位）"
+              placeholder="8 位数字配对码（如 4829-1735）"
               onChange={(e) => setDirectCode(e.target.value)}
             />
             {directCode && (
@@ -955,13 +970,13 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             )}
             {!snapshot.config.directActive && (
               <button type="button" className="dsh-ts-btn" onClick={() => setDirectCode(generateRandomPairingCode())}>
-                生成配对码
+                生成 8 位码
               </button>
             )}
             <button
               type="button"
               className="dsh-ts-btn"
-              disabled={busy || (!snapshot.config.directActive && directCode.trim().length < 16)}
+              disabled={busy || (!snapshot.config.directActive && normalizedCodeLength(directCode) < 8)}
               onClick={async () => {
                 setBusy(true)
                 try {
@@ -1145,10 +1160,11 @@ function TailscaleSettingsInner({ t }: TailscaleSettingsProps) {
             }}
           />
           <input
-            type="password"
+            type="text"
+            inputMode="numeric"
             autoComplete="off"
             className="dsh-ts-input"
-            placeholder="配对码（如有）"
+            placeholder="8 位配对码（可选）"
             id="dsh-ts-manual-pair"
             value={manualCode}
             onChange={(e) => setManualCode(e.target.value)}

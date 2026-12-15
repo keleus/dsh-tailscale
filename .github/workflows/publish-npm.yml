@@ -110,6 +110,12 @@ jobs:
 
       - name: Publish to npm (OIDC Trusted Publishing)
         run: |
+          NAME="${{ steps.pkg.outputs.name }}"
+          VERSION="${{ steps.pkg.outputs.version }}"
+          if [ "${{ inputs.dry_run }}" != "true" ] && npm view "${NAME}@${VERSION}" version >/dev/null 2>&1; then
+            echo "${NAME}@${VERSION} is already published on npm; skipping publish."
+            exit 0
+          fi
           # npm Trusted Publishing (OIDC) requires npm >= 11.5.1 and no empty _authToken in .npmrc
           if [ "${{ inputs.dry_run }}" != "true" ]; then
             npm install -g npm@latest

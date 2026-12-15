@@ -12,6 +12,19 @@ export const endpoint = '/tailscale-rc/v2'
 export const requestLimit = 256 * 1024
 export const responseLimit = 4 * 1024 * 1024
 export const requestLifetime = 5 * 60_000
+export const minPairingCodeLength = 8
+export const maxPairingCodeLength = 128
+
+/** Strips spaces and dashes so `4829-1735`, `4829 1735`, and `48291735` match identically. */
+export function normalizePairingCode(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  return raw.replace(/[\s-]+/g, '')
+}
+
+export function isValidPairingCode(raw: unknown): boolean {
+  const code = normalizePairingCode(raw)
+  return code.length >= minPairingCodeLength && code.length <= maxPairingCodeLength
+}
 
 export function newIdentity() {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')

@@ -15,6 +15,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { registerTailscaleRoutes } from './api-routes.js'
 import { ConnectionsStore, probeDirectConnection } from './connections-store.js'
 import { PairingStore } from './pairing-store.js'
+import { isValidPairingCode } from './rc-protocol.js'
 import { RemoteControlClient } from './remote-control-client.js'
 import { RemoteControlHost } from './remote-control-host.js'
 import { SidecarManager } from './sidecar-manager.js'
@@ -477,8 +478,8 @@ export class TailscaleService extends Service {
       if (!targetUrl) throw new Error('Private listener unavailable')
       const preferHttps = options?.preferHttps ?? this.effectivePreferHttps()
       const code = options?.pairingCode?.trim() ?? ''
-      if (code && (code.length < 16 || code.length > 128))
-        throw new Error('Use a 16–128 character pairing code')
+      if (code && !isValidPairingCode(code))
+        throw new Error('Use an 8-digit (or 8–128 character) pairing code')
       this.autoExposedOnce = true
       const bridgeKey = this.remoteHost.enableBridge(code)
       try {
@@ -517,9 +518,10 @@ export class TailscaleService extends Service {
         this.saveListeners({ direct: undefined })
       } else {
         if (!origin || !certFile || !keyFile) throw new Error('Configure a direct HTTPS listener first')
-        await this.remoteHost.startDirect({ origin, certFile, keyFile }, code.trim())
+        const trimmedCode = code.trim()
+        await this.remoteHost.startDirect({ origin, certFile, keyFile }, trimmedCode)
         try {
-          this.saveListeners({ direct: { origin, pairingCode: code.trim() } })
+          this.saveListeners({ direct: { origin, pairingCode: trimmedCode } })
         } catch (err) {
           await this.remoteHost.stopDirect()
           throw err

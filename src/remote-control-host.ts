@@ -3,7 +3,15 @@ import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 
 import { readFile } from 'node:fs/promises'
 import { createServer as createTlsServer, type Server as TlsServer } from 'node:https'
 import { BlockList, isIP } from 'node:net'
-import { endpoint, requestLifetime, requestLimit, responseLimit, verifyCall } from './rc-protocol.js'
+import {
+  endpoint,
+  isValidPairingCode,
+  normalizePairingCode,
+  requestLifetime,
+  requestLimit,
+  responseLimit,
+  verifyCall,
+} from './rc-protocol.js'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { hostname as osHostname, platform as osPlatform } from 'node:os'
@@ -235,7 +243,8 @@ export class RemoteControlHost {
     return Boolean(this.direct?.listening)
   }
 
-  async startDirect(config: DirectListener, code: string): Promise<void> {
+  async startDirect(config: DirectListener, rawCode: string): Promise<void> {
+    const code = rawCode.trim()
     const u = new URL(config.origin)
     const ip = u.hostname.replace(/^\[|\]$/g, '')
     if (
@@ -244,12 +253,11 @@ export class RemoteControlHost {
       !directNetworks.check(ip, isIP(ip) === 6 ? 'ipv6' : 'ipv4') ||
       u.origin !== config.origin ||
       !u.port ||
-      code.length < 16 ||
-      code.length > 128 ||
+      !isValidPairingCode(code) ||
       this.direct
     )
       throw new Error(
-        'Direct mode requires a specific HTTPS IP:port and a new pairing code (16–128 characters)',
+        'Direct mode requires a specific HTTPS IP:port and an 8-digit (or 8–128 character) pairing code',
       )
     const srv = createTlsServer(
       {
@@ -665,7 +673,7 @@ export class RemoteControlHost {
     if (action === 'pair') {
       const code = direct ? this.directCode : this.pairingCode
       if (!this.allow('pair:' + peer, 5) || this.pendingAuth.size >= 32) return deny(429)
-      if (code && (typeof args.code !== 'string' || !safeEqual(code, args.code))) return deny()
+      if (code && !safeEqual(normalizePairingCode(code), normalizePairingCode(args.code))) return deny()
       const label = (value: unknown) =>
         typeof value === 'string'
           ? value

@@ -992,3 +992,34 @@ test('tailnetOutbound switch gates embedded tsnet dialing and auto-routes .ts.ne
   await waitFor(() => svc.remoteClient.listDevices()[0]?.status === 'connected')
   assert.equal(svc.remoteClient.listDevices()[0]?.hasGrant, true)
 })
+
+test('8-digit pairing code accepts hyphen/space formatting and rejects codes shorter than 8 chars', async (t) => {
+  const host = new RemoteControlHost({ ctx: new Context(), getNodeHostname: () => 'host' })
+  await host.start()
+  const bridge = mockBridge(host, '48291735')
+  const client = new RemoteControlClient({
+    sidecar: { call: (...args) => bridge.call(...args) },
+    getNodeHostname: () => 'ctrl',
+    isTsnetRunning: () => true,
+  })
+  t.after(async () => {
+    client.dispose()
+    await host.dispose()
+  })
+
+  // Shorter than 8 digits must be rejected
+  await assert.rejects(
+    client.connectDevice({ mode: 'tsnet', targetUrl: 'https://peer.tail9c0b88.ts.net', pairingCode: '1234567' }),
+    /8-digit|8–128/i,
+  )
+
+  // Formatted 8-digit code (`4829-1735`) matches normalized host code (`48291735`)
+  const req = await client.connectDevice({
+    mode: 'tsnet',
+    targetUrl: 'https://peer.tail9c0b88.ts.net',
+    pairingCode: '4829-1735',
+  })
+  assert.equal(req.status, 'pending-approval')
+  await host.decideIncomingRequest(req.requestId, true)
+  await waitFor(() => client.listDevices()[0]?.status === 'connected')
+})
