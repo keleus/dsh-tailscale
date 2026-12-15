@@ -56,9 +56,12 @@
   },
   "scripts": {
     "build:sidecar": "node scripts/build-sidecar.mjs",
+    "build:sidecar:all": "node scripts/build-sidecar.mjs --all",
     "build:ts": "node scripts/build.mjs",
     "build": "pnpm run build:ts && pnpm run build:sidecar",
+    "build:all": "pnpm run build:ts && pnpm run build:sidecar:all",
     "pack:plugin": "pnpm run build && mkdir -p dist && pnpm pack --pack-destination dist",
+    "pack:plugin:all": "pnpm run build:all && mkdir -p dist && pnpm pack --pack-destination dist",
     "typecheck": "tsc --noEmit",
     "test:node": "node --test test/*.test.mjs",
     "test:go": "cd sidecar && go test -v ./...",
@@ -88,6 +91,23 @@
     "esbuild": "^0.25.0",
     "react": "^19.1.0",
     "typescript": "^5.8.2"
+  },
+  "author": "keleus <jen.hs@outlook.com>",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "tailscale",
+    "tsnet",
+    "p2p",
+    "remote-control"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@11.15.1",
+  "publishConfig": {
+    "access": "public"
   },
   "repository": {
     "type": "git",

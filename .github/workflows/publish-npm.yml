@@ -1,0 +1,139 @@
+name: Publish npm
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'npm dist-tag (e.g. latest, next, beta)'
+        required: false
+        default: 'latest'
+        type: string
+      dry_run:
+        description: 'Run full multi-platform build, tests, and npm publish --dry-run without publishing'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sidecar/go.mod
+          check-latest: true
+          cache-dependency-path: sidecar/go.sum
+
+      - name: Read package metadata and verify git tag
+        id: pkg
+        run: |
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            EXPECTED="v${VERSION}"
+            if [[ "${GITHUB_REF_NAME}" != "${EXPECTED}" ]]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match package.json version (${EXPECTED})" >&2
+              exit 1
+            fi
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            DIST_TAG="${{ inputs.tag }}"
+          elif [[ "${VERSION}" == *-* ]]; then
+            DIST_TAG="next"
+          else
+            DIST_TAG="latest"
+          fi
+          echo "dist_tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Build TypeScript & multi-platform Go sidecars (5 targets)
+        run: pnpm run build:all
+
+      - name: Verify client bundle & sidecar binaries
+        run: |
+          externals="$(grep -oE 'require\("[^"]+"\)' lib/client.js | sort -u)"
+          expected=$'require("react")\nrequire("react/jsx-runtime")'
+          if [ "$externals" != "$expected" ]; then
+            echo "Unexpected browser externals in lib/client.js: $externals" >&2
+            exit 1
+          fi
+          for f in \
+            bin/dsh-tailscale-sidecar-darwin-arm64 \
+            bin/dsh-tailscale-sidecar-darwin-amd64 \
+            bin/dsh-tailscale-sidecar-linux-amd64 \
+            bin/dsh-tailscale-sidecar-linux-arm64 \
+            bin/dsh-tailscale-sidecar-windows-amd64.exe; do
+            test -s "$f"
+          done
+          ls -lh bin/
+
+      - name: Run Go & Node test suites
+        run: pnpm run test
+
+      - name: Pack npm tarball
+        id: pack
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          pnpm pack --pack-destination dist
+          TARBALL="./$(ls dist/*.tgz | head -n 1)"
+          test -s "$TARBALL"
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          ls -lh "$TARBALL"
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # Upgrade npm to >=11.5 when using OIDC Trusted Publishing (no NPM_TOKEN secret)
+          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${{ inputs.dry_run }}" != "true" ]; then
+            npm install -g npm@latest
+          fi
+          ARGS=("${{ steps.pack.outputs.tarball }}" "--access" "public" "--tag" "${{ steps.pkg.outputs.dist_tag }}")
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS+=("--dry-run")
+          else
+            ARGS+=("--provenance")
+          fi
+          npm publish "${ARGS[@]}"
+
+      - name: Create or update GitHub Release
+        if: ${{ github.ref_type == 'tag' && inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "${{ steps.pack.outputs.tarball }}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" "${{ steps.pack.outputs.tarball }}" \
+              --title "${{ steps.pkg.outputs.name }} ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sidecar/go.mod
+          check-latest: true
+          cache-dependency-path: sidecar/go.sum
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Build TypeScript & Go sidecar
+        run: pnpm run build
+
+      - name: Verify client bundle externals
+        run: |
+          externals="$(grep -oE 'require\("[^"]+"\)' lib/client.js | sort -u)"
+          echo "$externals"
+          expected=$'require("react")\nrequire("react/jsx-runtime")'
+          if [ "$externals" != "$expected" ]; then
+            echo "Unexpected browser externals in lib/client.js" >&2
+            exit 1
+          fi
+
+      - name: Run Go & Node test suites
+        run: pnpm run test
